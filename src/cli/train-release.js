@@ -43,6 +43,17 @@
 //   --latest  release whatever origin/<branch> is now (default when run inside the release clone)
 // Env: RELEASE_CLONE_DIR (override clone path), RELEASE_TRAIN_MAX_WAIT_MIN (default 90), RELEASE_FORCE=1 (as deploy).
 //
+// v0.9.0 — build on the server (package.json "releaseTrain": { "build": "server", "server": { … } }):
+//   The caller only pushes its commit and starts the train ON the deploy server with one short SSH call
+//   (`systemd-run --user`, unit release-train-<repo>-<target>, so a dropped connection never kills the build).
+//   There server-train.js runs this very script with RELEASE_LOCAL=1 in a server-side release clone: lock, riders,
+//   blackout, CalVer, build.info/version.json, post-deploy steps, Slack and rollback work as before, only that
+//   "SSH" is local and nothing is uploaded. The caller waits with short, independently retried HTTPS requests on the
+//   public status file (server.statusUrl) and finally checks the product itself (server.liveUrl, field version).
+//   server: { clone: "/home/u/release-train/<Repo>", statusDir: "/var/www/release-status",
+//             statusUrl: "https://…/release-status/<Repo>-<target>.json", liveUrl: "https://…/version.json" }
+//   RELEASE_TRAIN_BUILD=local builds on this machine as before (fallback).
+//
 // File name ends with "release.js" on purpose: project bootstraps load their SSH secrets only for that script name.
 
 import { execSync, spawn } from 'child_process';
@@ -51,6 +62,7 @@ import os from 'os';
 import path from 'path';
 import { pathToFileURL, fileURLToPath } from 'url';
 import { connectFromEnv } from '../core/ssh.js';
+import { runServerTrain } from './server-trigger.js';
 import { tryAcquireReleaseLock, compareVersions, q } from '../core/release-lock.js';
 import { runDeploy } from './deploy.js';
 import { notify } from '../core/notify.js';
@@ -202,7 +214,7 @@ async function writeState(ssh, b, target, patch) {
 async function drive(ssh, b0, cloneDir, target) {
   let b = b0;
   const branch = b.REPO_BRANCH;
-  run('git fetch origin --tags --force --prune --quiet', cloneDir);
+  run(LOCAL ? 'git fetch origin --tags --force --quiet' : 'git fetch origin --tags --force --prune --quiet', cloneDir);
   run(`git checkout -q -f ${branch}`, cloneDir);
   run(`git reset -q --hard origin/${branch}`, cloneDir);
   const tip = sh('git rev-parse HEAD', cloneDir);
@@ -262,7 +274,7 @@ async function drive(ssh, b0, cloneDir, target) {
     run('npm run build', cloneDir, { BUILD_TARGET: target, ...prevEnv });
     if (validation) await validation;
     const here = path.dirname(fileURLToPath(import.meta.url));
-    run(`node "${path.join(here, 'write-version-info.js')}"`, cloneDir, { VERSION: version, DIST_DIR: b.DIST_DIR });
+    run(`node "${path.join(here, 'write-version-info.js')}"`, cloneDir, { VERSION: version, DIST_DIR: b.DIST_DIR, RELEASE_TIP: tip });
   } catch (e) {
     await writeState(ssh, b, target, { failed: { commit: tip, version, host: os.hostname(), at: new Date().toISOString(), error: String(e.message).slice(0, 300) } });
     await notify(`🔴 ${label(cloneDir, target)}: Build von main \`${tip.slice(0, 7)}\` fehlgeschlagen (${os.hostname()}).\n> ${String(e.message).slice(0, 300)}\nMitfahrer stoppen, bis ein Fix gepusht ist; live bleibt ${state.version || 'der bisherige Stand'}.`);
@@ -271,7 +283,7 @@ async function drive(ssh, b0, cloneDir, target) {
 
   // reserve the version before the deploy: a tag push never collides with other agents' pushes to the branch
   run(`git tag v${version} ${releaseCommit}`, cloneDir);
-  run(`git push -q --no-verify origin refs/tags/v${version}`, cloneDir);   // validated above, skip pre-push hooks
+  pushTag(version, cloneDir);   // validated above, skip pre-push hooks
 
   // v0.8.6: a job may have started on the server while we built (model release) — the deploy restarts the service
   for (let t0 = Date.now(), said = ''; ;) {
@@ -292,6 +304,7 @@ async function drive(ssh, b0, cloneDir, target) {
 }
 
 async function runTrain(agentDir, target, forcePush) {
+  if (serverMode(agentDir)) return runServerTrain({ agentDir, target, forcePush, push: flag('push'), sha: opt('sha'), latest: flag('latest'), log });
   const cloneDir = cloneDirFor(agentDir);
   const inClone = path.resolve(agentDir) === path.resolve(cloneDir);
   await ensureClone(cloneDir, agentDir);
@@ -426,7 +439,7 @@ async function rollback(callerDir, target, toVersion) {
   }
   try {
     const branch = b.REPO_BRANCH;
-    run('git fetch origin --tags --force --prune --quiet', cloneDir);
+    run(LOCAL ? 'git fetch origin --tags --force --quiet' : 'git fetch origin --tags --force --prune --quiet', cloneDir);
     const state = await readState(ssh, b, target);
     if (!state.version) throw new Error('Nothing known to be live — no rollback target.');
     const tags = sh('git tag -l "v*"', cloneDir).split('\n').map((t) => t.replace(/^v/, '')).filter((v) => /^\d+\.\d+\.\d+$/.test(v));
@@ -458,7 +471,7 @@ async function rollback(callerDir, target, toVersion) {
     const here = path.dirname(fileURLToPath(import.meta.url));
     run(`node "${path.join(here, 'write-version-info.js')}"`, cloneDir, { VERSION: version, DIST_DIR: b.DIST_DIR });
     run(`git tag v${version} ${releaseCommit}`, cloneDir);
-    run(`git push -q --no-verify origin refs/tags/v${version}`, cloneDir);
+    pushTag(version, cloneDir);
     const pkg = JSON.parse(fs.readFileSync(b.PACKAGE_JSON_FILE, 'utf8'));
     await runDeploy({ ...b, viaTrain: true, packageJson: { ...pkg, version } });
     const by = `${os.userInfo().username}@${os.hostname()}`;
@@ -472,6 +485,15 @@ async function rollback(callerDir, target, toVersion) {
     log(`⏪ ${version} (= content of v${backTo}) is live on ${target}. main stays blocked at ${badTip.slice(0, 7)} until the next push.`);
     await notify(`⏪ ${label(cloneDir, target)}: Rollback von ${state.version} auf den Stand von v${backTo} (live als ${version}) durch ${by}.\nmain bleibt bei \`${badTip.slice(0, 7)}\` gesperrt, bis ein Fix gepusht ist.`);
   } finally { await lock.release(); }
+}
+
+// v0.9.0: running ON the deploy server (releaseTrain.build "server"): its read-only deploy key cannot push tags. The
+// tag stays in the server clone (authoritative for the next version number); the caller pushes it to GitHub
+// afterwards (best effort). Everywhere else a failed tag push still stops the release, as before.
+const LOCAL = process.env.RELEASE_LOCAL === '1';
+function pushTag(version, cloneDir) {
+  try { run(`git push -q --no-verify origin refs/tags/v${version}`, cloneDir); }
+  catch (e) { if (!LOCAL) throw e; log(`ℹ️  Tag v${version} stays in the server clone (no push rights here) — the caller pushes it.`); }
 }
 
 let BLACKOUT = [];   // [[startMin, endMin], …] — filled in main()
@@ -506,6 +528,12 @@ function activeBlackout(now = new Date()) {
   return BLACKOUT.find(([a, b]) => (a <= b ? cur >= a && cur < b : cur >= a || cur < b)) || null;
 }
 
+/** v0.9.0: build on the deploy server instead of here (package.json releaseTrain.build === "server"). */
+function serverMode(dir) {
+  if (LOCAL || process.env.RELEASE_TRAIN_BUILD === 'local') return false;
+  return trainConfig(dir).build === 'server';
+}
+
 function worktreeOf(repoDir, name) {
   for (const block of sh('git worktree list --porcelain', repoDir).split(/\n\s*\n/)) {
     const wt = (block.match(/^worktree (.+)$/m) || [])[1];
@@ -533,6 +561,7 @@ async function main() {
     else if (process.env[k] === undefined) process.env[k] = String(v);
   }
   const rb = args.find((a) => a === '--rollback' || a.startsWith('--rollback='));
+  if (rb && serverMode(callerDir)) return runServerTrain({ agentDir: callerDir, target, rollback: rb, log });
   if (rb) return rollback(callerDir, target, rb.includes('=') ? rb.split('=')[1].replace(/^v/, '') : null);
   if (!branchArg) return runTrain(callerDir, target, false);
 

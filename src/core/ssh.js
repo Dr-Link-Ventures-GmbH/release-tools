@@ -1,8 +1,38 @@
 // src/core/ssh.js — one SSH connection from the project's env (SSH_HOST/USER/KEY/PASSPHRASE).
+// v0.9.0: RELEASE_LOCAL=1 (the train runs ON the deploy server, releaseTrain.build "server") returns a local stand-in
+// with the same surface (execCommand / putFile / dispose): lock, state, deploy and post-deploy steps stay unchanged.
 import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
+import { spawn } from 'child_process';
 import { NodeSSH } from 'node-ssh';
 
+/** Local stand-in for a NodeSSH connection: commands run in bash on this machine, putFile copies. */
+export function localConnection() {
+  return {
+    local: true,
+    execCommand(cmd, opts = {}) {
+      return new Promise((resolve, reject) => {
+        const p = spawn('bash', ['-c', cmd], { cwd: opts.cwd || process.cwd(), stdio: ['pipe', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        p.stdout.on('data', (d) => { stdout += d; });
+        p.stderr.on('data', (d) => { stderr += d; });
+        p.on('error', reject);
+        p.on('close', (code) => resolve({ stdout: stdout.trim(), stderr: stderr.trim(), code }));
+        p.stdin.on('error', () => {});
+        p.stdin.end(opts.stdin || '');
+      });
+    },
+    async putFile(local, remote) {
+      fs.mkdirSync(path.dirname(remote), { recursive: true });
+      fs.copyFileSync(local, remote);
+    },
+    dispose() {},
+  };
+}
+
 export async function connectFromEnv(envFile) {
+  if (process.env.RELEASE_LOCAL === '1') return localConnection();
   dotenv.config({ path: envFile });
   const cfg = {
     host: process.env.SSH_HOST,

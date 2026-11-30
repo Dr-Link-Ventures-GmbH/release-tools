@@ -66,6 +66,8 @@ const buildInfo = {
   user: process.env.USER || process.env.USERNAME || "unknown",
   dirty,
   upstream,
+  // v0.9.0: the tip of main this release was built from (the train's release commit above sits on top of it)
+  ...(process.env.RELEASE_TIP ? { tip: process.env.RELEASE_TIP } : {}),
 };
 
 try {
