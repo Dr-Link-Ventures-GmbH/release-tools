@@ -9,7 +9,8 @@
 //      a second caller finds the unit active and simply rides along,
 //   3. wait with short HTTPS requests on the public status file (server.statusUrl) until the commit is live,
 //   4. check the product itself (server.liveUrl, field "version"), then push the CalVer tag to GitHub (best effort —
-//      the server's deploy key is read-only; its own clone keeps the tag for the next version number).
+//      the server's deploy key is read-only; its own clone keeps the tag for the next version number). v0.9.1: also
+//      the tags of the last releases (state "recent") that are missing there.
 // The server side is server-train.js, which runs train-release.js with RELEASE_LOCAL=1 (lock, riders, blackout,
 // build.info/version.json, post-deploy, Slack, rollback unchanged).
 
@@ -203,13 +204,22 @@ export async function runServerTrain({ agentDir, target, forcePush = false, push
       await sleep(3000);
     }
   }
-  if (st.commit && version && !gitTry(`ls-remote --tags origin refs/tags/v${version}`, agentDir, 30_000)) {
+  // v0.9.1: ours and every recent release whose tag is missing on origin — a rider's commit can go live in a later
+  // round after its caller is gone (06.12.2026: v2026.12.265 never reached GitHub), and then nobody pushed that tag
+  const remoteTags = gitTry('ls-remote --tags origin', agentDir, 30_000);
+  const onOrigin = (v) => remoteTags !== null && remoteTags.split(/\r?\n/).some((l) => l.endsWith(`refs/tags/v${v}`));
+  const done = new Set();
+  for (const r of [{ version, commit: st.commit }, ...(Array.isArray(st.recent) ? st.recent : [])]) {
+    if (!r?.version || !r.commit || done.has(r.version)) continue;
+    done.add(r.version);
+    if (onOrigin(r.version)) continue;
+    const tries = r.version === version ? 3 : 1;
     let pushed = false;
-    for (let i = 1; i <= 3 && !pushed; i++) {
-      pushed = gitTry(`push -q --no-verify origin ${st.commit}:refs/tags/v${version}`, agentDir, 60_000) !== null;
-      if (!pushed && i < 3) await sleep(3000 * i);
+    for (let i = 1; i <= tries && !pushed; i++) {
+      pushed = gitTry(`push -q --no-verify origin ${r.commit}:refs/tags/v${r.version}`, agentDir, 60_000) !== null;
+      if (!pushed && i < tries) await sleep(3000 * i);
     }
-    log(pushed ? `🏷  Tag v${version} pushed` : `ℹ️  Tag v${version} not pushed (network) — it stays in the server clone.`);
+    log(pushed ? `🏷  Tag v${r.version} pushed` : `ℹ️  Tag v${r.version} not pushed — it stays in the server clone.`);
   }
   const secs = Math.round((Date.now() - tPushed) / 1000);
   log(rollback

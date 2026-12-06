@@ -20,6 +20,9 @@
 //   9. blackout window: no build starts inside it (0.8.3)
 //  10. busy check: while the server reports a running job, no build starts; it goes once the job is done (0.8.6)
 //  11. an agent with an older checkout (no busyCheck) still waits: the check of main in the release clone counts (0.8.8)
+//  12. a version number is never used twice (0.9.1): the live version counts even when its tag is not on origin
+//      yet, and a tag pushed by another train while this one builds makes the driver build again under the next
+//      number instead of failing; stale node_modules (package.json pins a newer release-tools) stop the train
 // Everything is removed afterwards (temp dir, remote dir) unless KEEP=1.
 import { execSync, spawn } from 'node:child_process';
 import http from 'node:http';
@@ -34,7 +37,8 @@ const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TRAIN = path.join(ROOT, 'src', 'cli', 'train-release.js');
 const A = require(process.env.ALPHA_CREDS || 'C:/Users/mail/projects/Claude/alpha-creds.cjs');
-const REMOTE = '/home/temruk/rt-test';
+// A = { host, connect(), pass() } and optionally user / keyPath / remoteDir (machines other than the notebook)
+const REMOTE = A.remoteDir || '/home/temruk/rt-test';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-test-'));
 const RUNLOG = path.join(os.tmpdir(), 'rt-test-last-runs.log');
 fs.writeFileSync(RUNLOG, '');
@@ -108,6 +112,7 @@ async function setup() {
     "import fs from 'node:fs';",
     "if (fs.existsSync('FAIL_BUILD')) { console.error('build broken on purpose'); process.exit(1); }",
     "if (fs.existsSync('SLOW_BUILD')) await new Promise((r) => setTimeout(r, 90_000));",
+    "if (fs.existsSync('PAUSE_BUILD')) await new Promise((r) => setTimeout(r, 25_000));",
     "const v = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;",
     "fs.mkdirSync('dist', { recursive: true }); fs.writeFileSync('dist/index.txt', v + '\\n');",
     // which repo content went live (rollback check)
@@ -115,7 +120,7 @@ async function setup() {
   ].join('\n'));
   fs.writeFileSync(path.join(main, 'scripts', 'bootstrap.js'), bootstrapSource([]));
   fs.writeFileSync(path.join(main, '.gitignore'), 'node_modules/\ndist/\n.env.test\n');
-  fs.writeFileSync(path.join(main, '.env.test'), `SSH_USER=temruk\nSSH_KEY=${fwd(path.join(os.homedir(), '.ssh', 'temruk@alpha.irenia.de.ed25519'))}\n`);
+  fs.writeFileSync(path.join(main, '.env.test'), `SSH_USER=${A.user || 'temruk'}\nSSH_KEY=${fwd(A.keyPath || path.join(os.homedir(), '.ssh', 'temruk@alpha.irenia.de.ed25519'))}\n`);
   // the release clone is a sibling of the main checkout's parent: <TMP>/_release/proj (RELEASE_CLONE_DIR)
   sh('npm install --no-audit --no-fund --silent && git add -A && git commit -q -m init && git push -q origin main', main);
   await remote(`rm -rf ${REMOTE} && mkdir -p ${REMOTE}`);
@@ -341,6 +346,48 @@ async function scenarioBusyFromMain() {
   check(r.code === 0 && /is live on test/.test(r.out), 'nach Ende des Jobs live');
 }
 
+async function scenarioVersionTaken() {
+  console.log('\n12. Versionsnummer schon vergeben (Marke eines anderen Zugs)');
+  const origin = path.join(TMP, 'origin.git');
+  const state = async () => JSON.parse((await remote(`cat ${REMOTE}/.release-state-test.json`)) || '{}');
+  const next = (v) => { const [y, m, p] = v.split('.').map(Number); return `${y}.${m}.${p + 1}`; };
+  // a) a server train released "ahead", its tag has not reached origin yet (the caller pushes it later or never)
+  const before = await state();
+  const ahead = next(before.version);
+  await remote(`printf %s '${JSON.stringify({ ...before, version: ahead })}' > ${REMOTE}/.release-state-test.json`);
+  const dir = agent('taken');
+  commit(dir, 'taken-a.txt', '12\n', 'commit after an untagged server release');
+  const r1 = await train(dir, ['--push']).done;
+  const s1 = await state();
+  check(r1.code === 0 && compareVersions(s1.version, ahead) > 0, `live Version ${ahead} ohne Marke auf origin: nächster Build nimmt ${s1.version}, nicht noch einmal ${ahead}`);
+  check(!sh('git tag -l "v*"', origin).split('\n').includes(`v${ahead}`), `v${ahead} wurde nicht ein zweites Mal vergeben`);
+  check(Array.isArray(s1.recent) && s1.recent[0]?.version === s1.version && s1.recent[0]?.commit === s1.commit, 'Release-Stand führt die letzten Releases (recent)');
+  // b) another train pushes "our" tag while we build
+  commit(dir, 'PAUSE_BUILD', '1\n', 'build pauses 25 s');
+  const run = train(dir, ['--push']);
+  let v = null;
+  for (let i = 0; i < 120 && !v; i++) { v = (run.out.match(/🚂 Driving (\S+)/) || [])[1] || null; if (!v) await sleep(500); }
+  check(!!v, `Fahrer baut ${v}`);
+  sh(`git tag v${v} ${before.commit}`, origin);   // the other train's push
+  const r2 = await run.done;
+  const s2 = await state();
+  check(r2.code === 0 && /was taken by another train/.test(r2.out), 'vergebene Nummer erkannt, kein Abbruch');
+  check((r2.out.match(/🚂 Driving/g) || []).length === 2 && compareVersions(s2.version, v) > 0, `neu gebaut und live als ${s2.version}`);
+  check(sh(`git rev-parse v${v}`, origin) === before.commit, `Marke v${v} des anderen Zugs unverändert`);
+  check((await remote(`cat ${REMOTE}/test/dist/index.txt`)) === s2.version, 'ausgelieferte Version = Release-Stand');
+  removeAndCommit(dir, 'PAUSE_BUILD', 'no pause');
+  // c) package.json pins a newer release-tools than the one that runs
+  const pkgFile = path.join(dir, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+  const keep = pkg.dependencies['@linkventures/release-tools'];
+  pkg.dependencies['@linkventures/release-tools'] = 'github:Dr-Link-Ventures-GmbH/release-tools#v99.0.0';
+  fs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2));
+  const r3 = await train(dir, ['--latest']).done;
+  check(r3.code !== 0 && /node_modules is stale/.test(r3.out), 'veraltetes node_modules: Zug hält mit klarer Meldung an');
+  pkg.dependencies['@linkventures/release-tools'] = keep;
+  fs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2));
+}
+
 async function main() {
   const t0 = Date.now();
   try {
@@ -360,6 +407,7 @@ async function main() {
     if (want(9)) await timed(scenarioBlackout);
     if (want(10)) await timed(scenarioBusy);
     if (want(11)) await timed(scenarioBusyFromMain);
+    if (want(12)) await timed(scenarioVersionTaken);
   } finally {
     if (process.env.KEEP !== '1') {
       await remote(`rm -rf ${REMOTE}`).catch(() => {});

@@ -54,6 +54,20 @@
 //             statusUrl: "https://…/release-status/<Repo>-<target>.json", liveUrl: "https://…/version.json" }
 //   RELEASE_TRAIN_BUILD=local builds on this machine as before (fallback).
 //
+// v0.9.1 — a version number is never used twice, and a tag that is already on origin no longer stops a release
+// (06.12.2026, TomicFundsApp: a worktree whose node_modules still carried 0.8.2 drove locally right after the server
+// train; the server's tag v2026.12.264 was not on GitHub yet, so the local driver built ANOTHER commit as 264 and
+// then died at "git push … refs/tags/v2026.12.264 — already exists"):
+//   - the next version counts from the release state on the server as well (state.version), not only from the tags
+//     this clone can see — a server train's tag reaches GitHub late (its caller pushes it) or never (caller gone);
+//   - pushTag: tag already on origin with the same commit = done; with another commit = the number was taken in the
+//     meantime → the driver builds again under the next number (twice at most) instead of failing;
+//   - the release state keeps the last ten releases ("recent": [{ version, commit }]); a server-mode caller pushes
+//     every one of them that is missing on origin, not only its own;
+//   - the caller's package.json pins a newer release-tools than the one running (stale node_modules, e.g. a
+//     worktree linked to a main checkout nobody ran npm install in) → stop with that message instead of running
+//     an old train. RELEASE_TOOLS_STALE_OK=1 overrides.
+//
 // File name ends with "release.js" on purpose: project bootstraps load their SSH secrets only for that script name.
 
 import { execSync, spawn } from 'child_process';
@@ -71,6 +85,22 @@ import { notify } from '../core/notify.js';
 function label(cloneDir, target) {
   const url = shTry('git config --get remote.origin.url', cloneDir) || cloneDir;
   return `*${path.basename(url).replace(/\.git$/, '')}* ${target}`;
+}
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SELF_VERSION = (() => { try { return JSON.parse(fs.readFileSync(path.join(HERE, '..', '..', 'package.json'), 'utf8')).version; } catch { return null; } })();
+
+/** v0.9.1: the caller's package.json pins a newer release-tools than the code that is running — its node_modules is
+ *  stale. Running on would mean an old train (other rules, maybe a local build next to the server train). */
+function assertNotStale(dir) {
+  if (process.env.RELEASE_TOOLS_STALE_OK === '1' || !SELF_VERSION) return;
+  let pkg; try { pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch { return; }
+  const spec = String({ ...pkg.dependencies, ...pkg.devDependencies }['@linkventures/release-tools'] || '');
+  const pin = (spec.match(/#v(\d+\.\d+\.\d+)$/) || [])[1];
+  if (!pin || compareVersions(pin, SELF_VERSION) <= 0) return;
+  let where = HERE; try { where = fs.realpathSync(HERE); } catch { /* keep */ }
+  const nm = where.split(/[\\/]node_modules[\\/]/)[0];
+  throw new Error(`release-tools ${SELF_VERSION} is running, but package.json pins v${pin} — node_modules is stale. Run "npm install" in ${nm} (a worktree linked to the main checkout's node_modules: pull and install there), then release again.`);
 }
 
 const POLL_MS = Number(process.env.RELEASE_TRAIN_POLL_MS || 10_000);
@@ -246,7 +276,8 @@ async function drive(ssh, b0, cloneDir, target) {
   // version: highest tag (or package.json on the branch, whichever is higher) + 1, CalVer
   const pkg = JSON.parse(fs.readFileSync(b.PACKAGE_JSON_FILE, 'utf8'));
   const tags = sh('git tag -l "v*"', cloneDir).split('\n').map((s) => s.replace(/^v/, '')).filter((v) => /^\d+\.\d+\.\d+$/.test(v));
-  const max = [pkg.version, ...tags].reduce((a, v) => (compareVersions(v, a) > 0 ? v : a), '0.0.0');
+  // v0.9.1: … or the version that is live — a server train's tag may not be on origin yet (its caller pushes it)
+  const max = [pkg.version, state.version, ...tags].filter(Boolean).reduce((a, v) => (compareVersions(v, a) > 0 ? v : a), '0.0.0');
   let version = calverNext(max);
   while (tags.includes(version)) version = calverNext(version);
   const commits = state.commit && shTry(`git rev-list --count ${state.commit}..HEAD`, cloneDir);
@@ -273,8 +304,7 @@ async function drive(ssh, b0, cloneDir, target) {
     }
     run('npm run build', cloneDir, { BUILD_TARGET: target, ...prevEnv });
     if (validation) await validation;
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    run(`node "${path.join(here, 'write-version-info.js')}"`, cloneDir, { VERSION: version, DIST_DIR: b.DIST_DIR, RELEASE_TIP: tip });
+    run(`node "${path.join(HERE, 'write-version-info.js')}"`, cloneDir, { VERSION: version, DIST_DIR: b.DIST_DIR, RELEASE_TIP: tip });
   } catch (e) {
     await writeState(ssh, b, target, { failed: { commit: tip, version, host: os.hostname(), at: new Date().toISOString(), error: String(e.message).slice(0, 300) } });
     await notify(`🔴 ${label(cloneDir, target)}: Build von main \`${tip.slice(0, 7)}\` fehlgeschlagen (${os.hostname()}).\n> ${String(e.message).slice(0, 300)}\nMitfahrer stoppen, bis ein Fix gepusht ist; live bleibt ${state.version || 'der bisherige Stand'}.`);
@@ -298,7 +328,7 @@ async function drive(ssh, b0, cloneDir, target) {
     await notify(`🔴 ${label(cloneDir, target)}: Deploy von ${version} (\`${tip.slice(0, 7)}\`) fehlgeschlagen (${os.hostname()}).\n> ${String(e.message).slice(0, 300)}\nDer nächste Release-Aufruf versucht es erneut.`);
     throw e;
   }
-  await writeState(ssh, b, target, { commit: tip, version, deployedAt: new Date().toISOString(), host: os.hostname(), failed: null });
+  await writeState(ssh, b, target, { commit: tip, version, deployedAt: new Date().toISOString(), host: os.hostname(), failed: null, recent: recentOf(state, version, tip) });
   if (state.failed) await notify(`🟢 ${label(cloneDir, target)}: wieder grün — ${version} (\`${tip.slice(0, 7)}\`) ist live.`);
   log(`🚀 ${version} (${tip.slice(0, 7)}) is live on ${target}.`);
 }
@@ -355,6 +385,7 @@ async function runTrain(agentDir, target, forcePush) {
   let start = Date.now();
   let lastHeld = '';
   let busySince = null;   // busy waits have their own limit (MAX_BUSY), the train limit counts only the rest
+  let taken = 0;          // v0.9.1: how often our version number was taken by another train while we built
   // the live commit may be newer than our last fetch (another machine drove): fetch once if it is unknown here
   const contained = (sha) => {
     if (!inClone && shTry(`git cat-file -e ${sha}`, gitDir) === null) shTry(`git fetch -q origin ${branch}`, agentDir);
@@ -410,6 +441,10 @@ async function runTrain(agentDir, target, forcePush) {
     }
     if (r.lock) {
       try { await drive(ssh, b, cloneDir, target); }   // ssh is owned (and disposed) by the lock now
+      catch (e) {
+        if (!e.versionTaken || ++taken > 2) throw e;
+        log(`↻ ${e.message} — building again under the next number.`);
+      }
       finally { await r.lock.release(); }
       continue;   // re-check: our commit is normally part of what we just built
     }
@@ -461,7 +496,7 @@ async function rollback(callerDir, target, toVersion) {
     if (!fs.existsSync(stamp) || fs.readFileSync(stamp, 'utf8').trim() !== want) {
       run('npm install --no-audit --no-fund', cloneDir); fs.writeFileSync(stamp, want);
     }
-    const max = tags.reduce((a, v) => (compareVersions(v, a) > 0 ? v : a), '0.0.0');
+    const max = [state.version, ...tags].filter(Boolean).reduce((a, v) => (compareVersions(v, a) > 0 ? v : a), '0.0.0');
     let version = calverNext(max);
     while (tags.includes(version)) version = calverNext(version);
     run(`npm version ${version} --no-git-tag-version --allow-same-version`, cloneDir);
@@ -478,6 +513,7 @@ async function rollback(callerDir, target, toVersion) {
     await writeState(ssh, b, target, {
       commit: base, version, deployedAt: new Date().toISOString(), host: os.hostname(),
       rolledBack: { from: state.version, fromCommit: state.commit, to: backTo, by, at: new Date().toISOString() },
+      recent: recentOf(state, version, base),
       // block the current tip: riders stop, nobody ships it again by accident; a new push gets a fresh build
       failed: { commit: badTip, version: state.version, host: os.hostname(), at: new Date().toISOString(),
                 error: `rolled back to v${backTo} by ${by} — push a fix, then release again` },
@@ -490,11 +526,27 @@ async function rollback(callerDir, target, toVersion) {
 // v0.9.0: running ON the deploy server (releaseTrain.build "server"): its read-only deploy key cannot push tags. The
 // tag stays in the server clone (authoritative for the next version number); the caller pushes it to GitHub
 // afterwards (best effort). Everywhere else a failed tag push still stops the release, as before.
+// v0.9.1: a rejected push is looked at before it stops anything — the tag may simply be there already (same commit),
+// or another train took the number while we built (other commit): then the caller of drive() builds again.
 const LOCAL = process.env.RELEASE_LOCAL === '1';
 function pushTag(version, cloneDir) {
   try { run(`git push -q --no-verify origin refs/tags/v${version}`, cloneDir); }
-  catch (e) { if (!LOCAL) throw e; log(`ℹ️  Tag v${version} stays in the server clone (no push rights here) — the caller pushes it.`); }
+  catch (e) {
+    if (LOCAL) { log(`ℹ️  Tag v${version} stays in the server clone (no push rights here) — the caller pushes it.`); return; }
+    const remote = (shTry(`git ls-remote --tags origin refs/tags/v${version}`, cloneDir) || '').split(/\s/)[0];
+    const mine = shTry(`git rev-parse refs/tags/v${version}`, cloneDir);
+    if (remote && remote === mine) { log(`ℹ️  Tag v${version} is already on origin (same commit).`); return; }
+    if (remote) {
+      shTry(`git tag -d v${version}`, cloneDir);   // ours never left this clone; the next fetch brings the real one
+      throw Object.assign(new Error(`Version ${version} was taken by another train while this one built (tag on origin = ${remote.slice(0, 7)}, built here = ${String(mine).slice(0, 7)}); nothing was deployed`), { versionTaken: true });
+    }
+    throw e;
+  }
 }
+
+/** v0.9.1: the last ten releases, newest first — a server-mode caller pushes their tags if they are missing on origin */
+const recentOf = (state, version, commit) =>
+  [{ version, commit }, ...(Array.isArray(state.recent) ? state.recent : []).filter((r) => r?.version && r.version !== version)].slice(0, 10);
 
 let BLACKOUT = [];   // [[startMin, endMin], …] — filled in main()
 let BUSY_CHECK = null;   // shell command from package.json releaseTrain.busyCheck — filled in main()
@@ -549,6 +601,8 @@ async function main() {
   const branchArg = opt('branch') || positionals[1] || null;
   if (!target) throw new Error('Usage: release-train <target> [<branch>] [--push] [--sha=<commit>] [--latest]');
   const callerDir = process.cwd();
+  // not on the deploy server and not inside the release clone: both update their node_modules themselves while driving
+  if (!LOCAL && !(() => { try { return path.resolve(cloneDirFor(callerDir)) === path.resolve(callerDir); } catch { return false; } })()) assertNotStale(callerDir);
   BLACKOUT = parseBlackout(process.env.RELEASE_TRAIN_BLACKOUT ?? trainConfig(callerDir).blackout);
   BUSY_CHECK = process.env.RELEASE_TRAIN_BUSY_CHECK ?? (trainConfig(callerDir).busyCheck || null);
   MAX_BUSY_MIN = trainConfig(callerDir).maxBusyMin ?? null;
