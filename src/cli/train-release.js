@@ -54,6 +54,8 @@
 //             statusUrl: "https://…/release-status/<Repo>-<target>.json", liveUrl: "https://…/version.json" }
 //   RELEASE_TRAIN_BUILD=local builds on this machine as before (fallback).
 //
+// v0.9.2 — releaseTrain.server.targets.<target> overrides clone/statusUrl/liveUrl per target ("{repo}"/"{target}" work
+//   too), so one repo can have staging and production on the same server, each with its own server clone and live check.
 // v0.9.1 — a version number is never used twice, and a tag that is already on origin no longer stops a release
 // (06.12.2026, TomicFundsApp: a worktree whose node_modules still carried 0.8.2 drove locally right after the server
 // train; the server's tag v2026.12.264 was not on GitHub yet, so the local driver built ANOTHER commit as 264 and

@@ -1,4 +1,4 @@
-// src/cli/server-trigger.js — caller side of releaseTrain.build "server" (v0.9.0).
+// src/cli/server-trigger.js — caller side of releaseTrain.build "server" (v0.9.0; per-target overrides v0.9.2).
 //
 // Why: on a shaky link (iPhone hotspot) the old train broke off in long TCP connections — clone fetch, npm, the dist
 // upload over SSH, idle lock connections — and every break threw the whole train back (30.11.2026: 20+ min for one
@@ -76,12 +76,18 @@ async function fetchJson(url) {
 
 export async function runServerTrain({ agentDir, target, forcePush = false, push = false, sha = null, latest = false, rollback = null, log = console.log }) {
   const t0 = Date.now();
-  const cfg = trainCfg(agentDir).server || {};
+  // v0.9.2: per-target overrides (releaseTrain.server.targets.<target>, e.g. staging needs its own clone and liveUrl);
+  // "{repo}"/"{target}" work in clone, statusUrl and liveUrl.
+  const base = trainCfg(agentDir).server || {};
+  const cfg = { ...base, ...((base.targets || {})[target] || {}) };
+  delete cfg.targets;
   for (const k of ['clone', 'statusDir', 'statusUrl']) if (!cfg[k]) throw new Error(`package.json releaseTrain.server.${k} missing (build "server").`);
   const b = await loadBootstrap(agentDir);
   const branch = b.REPO_BRANCH || 'main';
   const repo = path.basename(git('config --get remote.origin.url', agentDir)).replace(/\.git$/, '');
-  const statusUrl = cfg.statusUrl.replace('{repo}', repo).replace('{target}', target);
+  const fill = (v) => (typeof v === 'string' ? v.replaceAll('{repo}', repo).replaceAll('{target}', target) : v);
+  for (const k of ['clone', 'statusUrl', 'liveUrl']) cfg[k] = fill(cfg[k]);
+  const statusUrl = cfg.statusUrl;
   const statusFile = `${cfg.statusDir.replace(/\/+$/, '')}/${repo}-${target}.json`;
   const stateFile = `${b.REMOTE_BASE_PATH.replace(/\/+$/, '')}/.release-state-${target}.json`;
 
