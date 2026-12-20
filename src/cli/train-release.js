@@ -90,6 +90,7 @@
 //     is deployed before the push has succeeded; a push that loses the race to another agent throws the build
 //     away and takes the normal road (rebase again, push, ride or drive). Not with blackout or busyCheck.
 //     RELEASE_TRAIN_FAST=0 switches it off.
+// v0.9.7 — the validator after a release runs at the lowest process priority.
 // v0.9.6 — delta deploy (cli/deploy.js, core/delta.js): only new or changed files are uploaded, the server builds the
 //   new directory from hard links to the live one and the result is verified there by checksum; any doubt means a
 //   full upload as before. RELEASE_DELTA=0 switches it off.
@@ -673,6 +674,10 @@ function runLogged(cmd, cwd, env, logFile) {
 }
 
 async function validateAfter(cloneDir, target) {
+  // v0.9.7: lowest priority for the validator and everything it starts (npm install, typecheck, test suite) — a
+  // release that follows right behind, and whoever works on this machine, come first (NAKPortal 20.12.2026: a build
+  // next to a running validation took 13.8 s instead of 7, the whole release 42 s instead of 18)
+  try { os.setPriority(process.pid, os.constants.priority.PRIORITY_LOW); } catch { /* not allowed here */ }
   const dir = validateDirFor(cloneDir);
   fs.mkdirSync(path.dirname(dir), { recursive: true });
   // one runs, at most one waits: the waiter checks whatever is live when its turn comes
