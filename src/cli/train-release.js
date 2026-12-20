@@ -90,6 +90,10 @@
 //     is deployed before the push has succeeded; a push that loses the race to another agent throws the build
 //     away and takes the normal road (rebase again, push, ride or drive). Not with blackout or busyCheck.
 //     RELEASE_TRAIN_FAST=0 switches it off.
+// v0.9.9 — fewer process starts. On Windows every git call costs 80–100 ms, and a release made about thirty of them
+//   before the build began, many twice (the same HEAD, the same common dir, the same ancestor test): results are
+//   kept, checkout + reset is one command, the release commit needs no status and no rev-parse, build.info is
+//   written in-process instead of by a separate node. RELEASE_TRACE=1 prints every command with its duration.
 // v0.9.8 — no more console windows from the validator (Windows). It is started detached so that it survives the
 //   release command — and a detached process has NO console, so every command it ran (git, npm install, the
 //   validation itself) got a new one, which Windows 11 shows as a Windows Terminal window: with several agents
@@ -148,10 +152,14 @@ const args = process.argv.slice(2);
 const flag = (name) => args.includes(`--${name}`);
 const opt = (name) => (args.find((a) => a.startsWith(`--${name}=`)) || '').split('=').slice(1).join('=') || null;
 
-const sh = (cmd, cwd, env) => execSync(cmd, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: env ? { ...process.env, ...env } : process.env })
-  .toString().trim();
+// RELEASE_TRACE=1 prints every command the train runs with its duration (where does a release spend its time?)
+const TRACE = process.env.RELEASE_TRACE === '1';
+const T0 = Date.now();
+const traced = (cmd, fn) => { if (!TRACE) return fn(); const t = Date.now(); try { return fn(); } finally { console.log(`   ⏱ +${String(t - T0).padStart(5)} ${String(Date.now() - t).padStart(5)} ms  ${cmd.slice(0, 110)}`); } };
+const sh = (cmd, cwd, env) => traced(cmd, () => execSync(cmd, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: env ? { ...process.env, ...env } : process.env })
+  .toString().trim());
 const shTry = (cmd, cwd) => { try { return sh(cmd, cwd); } catch { return null; } };
-const run = (cmd, cwd, env) => execSync(cmd, { cwd, stdio: ['ignore', 'inherit', 'inherit'], env: env ? { ...process.env, ...env } : process.env });
+const run = (cmd, cwd, env) => traced(cmd, () => execSync(cmd, { cwd, stdio: ['ignore', 'inherit', 'inherit'], env: env ? { ...process.env, ...env } : process.env }));
 const t = () => new Date().toLocaleTimeString('de-DE');
 const log = (...a) => console.log(`[${t()}]`, ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -170,7 +178,9 @@ function calverNext(max) {
 
 function isAncestor(sha, of, cwd) {
   if (!sha || !of) return false;
-  try { execSync(`git merge-base --is-ancestor ${sha} ${of}`, { cwd, stdio: 'ignore' }); return true; } catch { return false; }
+  return traced(`git merge-base --is-ancestor ${String(sha).slice(0, 7)} ${String(of).slice(0, 20)}`, () => {
+    try { execSync(`git merge-base --is-ancestor ${sha} ${of}`, { cwd, stdio: 'ignore' }); return true; } catch { return false; }
+  });
 }
 
 /** Resolve the release clone: projects/_release/<repo>, next to the main checkout's parent. */
@@ -178,9 +188,14 @@ function trainConfig(dir) {
   try { return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).releaseTrain || {}; } catch { return {}; }
 }
 
+const memo = (fn) => { const m = new Map(); return (k) => { if (!m.has(k)) m.set(k, fn(k)); return m.get(k); }; };
+/** <repo>/.git of the repository a checkout or worktree belongs to */
+const commonDirOf = memo((dir) => path.resolve(dir, sh('git rev-parse --git-common-dir', dir)));
+const originUrlOf = memo((dir) => shTry('git config --get remote.origin.url', dir) || 'unknown');
+
 function cloneDirFor(agentDir) {
   if (process.env.RELEASE_CLONE_DIR) return path.resolve(process.env.RELEASE_CLONE_DIR);
-  const common = path.resolve(agentDir, sh('git rev-parse --git-common-dir', agentDir));
+  const common = commonDirOf(agentDir);
   const mainCheckout = path.dirname(common);
   const cfg = trainConfig(agentDir).clone;
   if (cfg === 'main-checkout') return mainCheckout;
@@ -196,7 +211,7 @@ function cloneDirFor(agentDir) {
  *  (e.g. .google-service-account.json, which BetaOSBase's preinstall check requires) — never directories.
  *  Runs on every call and only fills in what is missing, so an interrupted first setup heals itself. */
 function copyLocalConfig(cloneDir, agentDir) {
-  const mainCheckout = path.dirname(path.resolve(agentDir, sh('git rev-parse --git-common-dir', agentDir)));
+  const mainCheckout = path.dirname(commonDirOf(agentDir));
   for (const src of [...new Set([agentDir, mainCheckout])]) {
     if (path.resolve(src) === path.resolve(cloneDir)) continue;
     const ignored = (shTry('git ls-files --others --ignored --exclude-standard --directory', src) || '').split(/\r?\n/)
@@ -287,13 +302,13 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
   // v0.9.3 fast path: build the caller's own rebased commit while its push to the branch is still on its way
   // (no fetch — the version also counts from the release state, and a taken tag makes the driver build again)
   if (!ownTip) run(LOCAL ? 'git fetch origin --tags --force --quiet' : 'git fetch origin --tags --force --prune --quiet', cloneDir);
-  run(`git checkout -q -f ${branch}`, cloneDir);
-  run(`git reset -q --hard ${ownTip || `origin/${branch}`}`, cloneDir);
+  // one command for "check the branch out and put it exactly there" (was checkout -f + reset --hard)
+  run(`git checkout -q -f -B ${branch} ${ownTip || `origin/${branch}`}`, cloneDir);
   const pushLost = async () => {
     if (!pushed || await pushed) return;
     throw Object.assign(new Error(`Push of ${ownTip.slice(0, 7)} lost the race to another agent — nothing was deployed`), { pushLost: true });
   };
-  const tip = sh('git rev-parse HEAD', cloneDir);
+  const tip = ownTip || sh('git rev-parse HEAD', cloneDir);
   // the project bootstrap may have changed with the commits just pulled (deploy items, secrets): load it fresh
   b = { ...(await loadBootstrap(cloneDir)), target };
   // v0.8.8: the busy check of what is being built (main in the release clone), not only the caller's own checkout:
@@ -302,7 +317,7 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
   if (trainConfig(cloneDir).maxBusyMin !== undefined) MAX_BUSY_MIN = trainConfig(cloneDir).maxBusyMin;   // v0.8.9: main decides
 
   const state = await readState(ssh, b, target);
-  if (state.commit && isAncestor(tip, state.commit, cloneDir)) { log(`✅ ${tip.slice(0, 7)} is already live (${state.version}).`); return state.commit; }
+  if (state.commit && (state.commit === tip || isAncestor(tip, state.commit, cloneDir))) { log(`✅ ${tip.slice(0, 7)} is already live (${state.version}).`); return state.commit; }
   if (state.failed?.commit === tip) {
     throw new Error(`Tip ${tip.slice(0, 7)} already failed (${state.failed.host}, ${state.failed.at}): ${state.failed.error} — push a fix, then release again.`);
   }
@@ -326,9 +341,7 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
   const max = [pkg.version, state.version, ...tags].filter(Boolean).reduce((a, v) => (compareVersions(v, a) > 0 ? v : a), '0.0.0');
   let version = calverNext(max);
   while (tags.includes(version)) version = calverNext(version);
-  const commits = state.commit && shTry(`git rev-list --count ${state.commit}..HEAD`, cloneDir);
-  log(`🚂 Driving ${version} = ${tip.slice(0, 7)}${commits ? ` (${commits} commits since ${state.version})` : ''}`);
-  let releaseCommit = tip;
+  log(`🚂 Driving ${version} = ${tip.slice(0, 7)}${state.version ? ` (live: ${state.version})` : ''}`);
   const validateCmd = process.env.RELEASE_VALIDATE_CMD || b.VALIDATE_CMD;
   const after = !!validateCmd && validateMode(b) === 'after';
   let tagPush = null;
@@ -339,10 +352,9 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
     // The change becomes a release commit on top of the tip that only the TAG carries — never pushed to the branch,
     // so it cannot collide with other agents. Builds from the committed tree (git archive HEAD) see it as well.
     setVersion(version, cloneDir);
-    if (sh('git status --porcelain --untracked-files=no', cloneDir)) {
-      run(`git commit -q -a --no-verify -m "release v${version}"`, cloneDir);
-      releaseCommit = sh('git rev-parse HEAD', cloneDir);
-    }
+    // commit without asking first; it only fails when the version did not change anything (then the tip is tagged)
+    try { sh(`git commit -q -a --no-verify -m "release v${version}"`, cloneDir); }
+    catch (e) { if (sh('git status --porcelain --untracked-files=no', cloneDir)) throw e; }
     let validation = null;
     if (validateCmd && !after) {
       log(`🧪 Validation in parallel: ${validateCmd}`);
@@ -351,11 +363,11 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
       validation.catch(() => {});
     }
     // v0.9.3: reserve the version while the build runs — a tag push never collides with pushes to the branch
-    run(`git tag v${version} ${releaseCommit}`, cloneDir);
+    run(`git tag v${version}`, cloneDir);   // HEAD: the release commit, or the tip when there was nothing to commit
     tagPush = pushTagAsync(version, cloneDir);
     run('npm run build', cloneDir, { BUILD_TARGET: target, ...prevEnv });
     if (validation) await validation;
-    run(`node "${path.join(HERE, 'write-version-info.js')}"`, cloneDir, { VERSION: version, DIST_DIR: b.DIST_DIR, RELEASE_TIP: tip });
+    writeBuildInfo(cloneDir, b.DIST_DIR, { version, branch, tip });
   } catch (e) {
     // the number belongs to a build that never went live: take the tag back (best effort), nobody rolls back to it
     const dropTag = async () => { if (tagPush) { const there = await tagPush.then(() => true, () => false); shTry(`git tag -d v${version}`, cloneDir); if (there && !LOCAL) shTry(`git push -q --no-verify origin :refs/tags/v${version}`, cloneDir); } };
@@ -412,18 +424,23 @@ async function runTrain(agentDir, target, forcePush) {
   let early = connectFromEnv(b.ENV_FILE).catch(() => null);
   // v0.9.5: the fast path does without this fetch (about 2 s) — see below; everything else fetches first
   const pushing = !inClone && !opt('sha') && !flag('latest') && (forcePush || flag('push'));
+  // HEAD and the origin ref in one call; null when the ref is not there yet
+  const refs = pushing ? shTry(`git rev-parse HEAD refs/remotes/origin/${branch}`, agentDir) : null;
+  const head0 = refs ? refs.split(/\s+/)[0] : null;
+  const pushed0 = head0 ? isAncestor(head0, `origin/${branch}`, agentDir) : null;   // already on origin (as far as this repo knows)
+  // the clone sees the agent's commits without a fetch: it is the main checkout of the same repository …
+  const shared = !inClone && path.resolve(cloneDir, '.git') === commonDirOf(agentDir);
+  const sees = (sha) => shared || shTry(`git cat-file -e ${sha}`, cloneDir) !== null;   // … or has the object anyway
   const fastOk = pushing && process.env.RELEASE_TRAIN_FAST !== '0' && !LOCAL && !BLACKOUT.length && !BUSY_CHECK
-    && shTry(`git rev-parse -q --verify refs/remotes/origin/${branch}`, agentDir) !== null
-    && !isAncestor(sh('git rev-parse HEAD', agentDir), `origin/${branch}`, agentDir)
-    && shTry(`git cat-file -e ${sh('git rev-parse HEAD', agentDir)}`, cloneDir) !== null;   // the clone shares this repository
+    && head0 !== null && pushed0 === false && sees(head0);
   let fetched = false;
   const fetchOnce = async () => { if (!fetched && !inClone) { await retry(() => run(`git fetch -q origin ${branch}`, agentDir), 'fetch'); fetched = true; } };
   if (!fastOk) await fetchOnce();
   let want = opt('sha') ? sh(`git rev-parse ${opt('sha')}`, gitDir) : null;
   if (!want && (flag('latest') || inClone)) want = sh(`git ls-remote origin refs/heads/${branch}`, gitDir).split(/\s/)[0];
   if (!want) {
-    want = sh('git rev-parse HEAD', agentDir);
-    if (!isAncestor(want, `origin/${branch}`, agentDir)) {
+    want = head0 && !fetched ? head0 : sh('git rev-parse HEAD', agentDir);
+    if (!(head0 && !fetched ? pushed0 : isAncestor(want, `origin/${branch}`, agentDir))) {
       if (!forcePush && !flag('push')) throw new Error(`HEAD ${want.slice(0, 7)} is not on origin/${branch} — push it first (or call with --push).`);
       if (sh('git status --porcelain --untracked-files=no', agentDir)) throw new Error('Uncommitted changes — commit first.');
       const rebaseConflict = (e) => {
@@ -437,7 +454,7 @@ async function runTrain(agentDir, target, forcePush) {
       if (fastOk) {
         try { run(`git rebase -q origin/${branch}`, agentDir); } catch (e) { throw rebaseConflict(e); }
         const mine = sh('git rev-parse HEAD', agentDir);
-        const ssh = shTry(`git cat-file -e ${mine}`, cloneDir) !== null ? await early : null;   // the clone must see the commit
+        const ssh = sees(mine) ? await early : null;   // the clone must see the commit
         if (ssh) {
           early = null;
           const r = await tryAcquireReleaseLock(ssh, { REMOTE_BASE_PATH: b.REMOTE_BASE_PATH, target, log }).catch(() => ({}));
@@ -452,7 +469,7 @@ async function runTrain(agentDir, target, forcePush) {
               log(`↻ ${e.message} — taking the normal road.`);
             }
             finally { await pushed; await r.lock.release(); }
-            if (liveTip && isAncestor(mine, liveTip, agentDir)) { log(`✅ ${mine.slice(0, 7)} is live on ${target}.`); return; }
+            if (liveTip && (liveTip === mine || isAncestor(mine, liveTip, agentDir))) { log(`✅ ${mine.slice(0, 7)} is live on ${target}.`); return; }
           } else if (r.held) { ssh.dispose(); }
           else { try { ssh.dispose(); } catch { /* broken connection */ } }
         }
@@ -797,6 +814,25 @@ function pushTagAsync(version, cloneDir) {
   }).then((ok) => { if (!ok) pushTag(version, cloneDir); });   // the sync path looks at why it was refused
   p.catch(() => {});
   return p;
+}
+
+/** v0.9.9: <dist>/build.info, the same content cli/write-version-info.js writes — without a node start of its own */
+function writeBuildInfo(cloneDir, distDir, { version, branch, tip }) {
+  const info = {
+    version,
+    commit: shTry('git rev-parse --short HEAD', cloneDir) || 'unknown',
+    branch,
+    builtAt: new Date().toISOString(),
+    nodeVersion: process.version,
+    user: process.env.USER || process.env.USERNAME || 'unknown',
+    dirty: !!shTry('git status --porcelain', cloneDir),
+    upstream: originUrlOf(cloneDir),
+    tip,   // the tip of main this release was built from (the release commit sits on top of it)
+  };
+  const dir = path.resolve(cloneDir, distDir);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'build.info'), JSON.stringify(info, null, 2) + '\n', 'utf8');
+  log(`📦 build.info written → ${path.relative(cloneDir, path.join(dir, 'build.info'))}`);
 }
 
 /** v0.9.3: what `npm version <v> --no-git-tag-version` does, without starting npm (about a second on Windows) —
