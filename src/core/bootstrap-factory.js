@@ -111,6 +111,8 @@ export default function makeBootstrap(config) {
       RUN_COMPOSER: !!config.runComposer,
       POST_DEPLOY_COMMANDS: Array.isArray(config.postDeployCommands) ? config.postDeployCommands : [],
       VALIDATE_CMD: config.validateCmd || null,
+      // v0.9.3: 'after' = deploy first, validate afterwards in a separate worktree, roll back automatically when red
+      VALIDATE_MODE: config.validateMode === 'after' ? 'after' : 'before',
     };
   })();
 }

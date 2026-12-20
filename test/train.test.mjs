@@ -23,6 +23,12 @@
 //  12. a version number is never used twice (0.9.1): the live version counts even when its tag is not on origin
 //      yet, and a tag pushed by another train while this one builds makes the driver build again under the next
 //      number instead of failing; stale node_modules (package.json pins a newer release-tools) stop the train
+//  13. validation after going live (0.9.3): the release returns without waiting for the tests; a detached validator
+//      checks the live commit in its own worktree and records it; a red commit is rolled back automatically to the
+//      last one that passed (Slack 🔴 + ⏪), and the fix releases normally again
+//  14. push and build at the same time (0.9.3): with the main checkout as release clone the caller takes the lock,
+//      pushes in the background and builds its own commit meanwhile; a push that fails throws that build away,
+//      nothing of it goes live, and the normal road releases the commit
 // Everything is removed afterwards (temp dir, remote dir) unless KEEP=1.
 import { execSync, spawn } from 'node:child_process';
 import http from 'node:http';
@@ -388,6 +394,74 @@ async function scenarioVersionTaken() {
   fs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2));
 }
 
+async function scenarioValidateAfter() {
+  console.log('\n13. Prüfung nach dem Livegang, Rot rollt automatisch zurück');
+  const env = { RELEASE_VALIDATE_MODE: 'after', RELEASE_VALIDATE_CMD: 'node validate.mjs' };
+  const state = async () => JSON.parse((await remote(`cat ${REMOTE}/.release-state-test.json`)) || '{}');
+  const good = async () => JSON.parse((await remote(`cat ${REMOTE}/.release-validated-test.json 2>/dev/null`)) || '{}');
+  const files = async () => remote(`cat ${REMOTE}/test/dist/files.txt`);
+  const until = async (fn, secs) => { for (const t0 = Date.now(); Date.now() - t0 < secs * 1000; await sleep(2000)) if (await fn()) return true; return false; };
+  const idle = () => until(() => !fs.existsSync(path.join(TMP, '_release', 'proj-validate.running')) && !fs.existsSync(path.join(TMP, '_release', 'proj-validate.waiting')), 240);
+  const before = await state();
+  const dir = agent('val');
+  // the "tests": slow enough that waiting for them would show, red while RED.txt exists
+  commit(dir, 'validate.mjs', "import fs from 'node:fs';\nawait new Promise((r) => setTimeout(r, 8000));\nif (fs.existsSync('RED.txt')) { console.error('test suite red on purpose'); process.exit(1); }\nfs.accessSync('node_modules/@linkventures/release-tools/package.json');\n", 'add validation');
+  const t1 = Date.now();
+  const r1 = await train(dir, ['--push'], env).done;
+  const tookMs = Date.now() - t1;
+  const s1 = await state();
+  check(r1.code === 0 && /Validation runs after the release/.test(r1.out) && !/Validation in parallel/.test(r1.out), 'Release kehrt zurück, ohne auf die Prüfung zu warten');
+  check((await good()).commit === before.commit, `vorher live gewesener Stand ${before.version} gilt als geprüft`);
+  check(await until(async () => (await good()).commit === s1.commit, 240), `Prüfer trägt ${s1.version} danach als geprüft ein (Release selbst: ${Math.round(tookMs / 1000)} s)`);
+  await idle();
+  commit(dir, 'RED.txt', 'x\n', 'break the tests');
+  const r2 = await train(dir, ['--push'], env).done;
+  const s2 = await state();
+  check(r2.code === 0 && (await files()).includes('RED.txt'), `rote Version ${s2.version} ist zunächst live`);
+  check(await until(async () => !(await files()).includes('RED.txt'), 240), 'Prüfer rollt automatisch zurück: RED.txt ist nicht mehr live');
+  await idle();
+  const s3 = await state();
+  check(s3.rolledBack?.to === s1.version && s3.commit === s1.commit && compareVersions(s3.version, s2.version) > 0, `zurück auf den Stand von ${s1.version}, live als ${s3.version}`);
+  check((await good()).commit === s1.commit, 'geprüfter Stand bleibt der letzte grüne');
+  check(slackMessages.some((m) => m.startsWith('🔴') && /NACH dem Livegang/.test(m) && /red on purpose/.test(m)), 'Slack-Meldung 🔴 mit dem Ende des Prüfprotokolls');
+  const rider = await train(dir, ['--latest'], env).done;
+  check(rider.code !== 0 && !/🚂 Driving/.test(rider.out), 'rote Spitze wird nicht erneut ausgeliefert');
+  removeAndCommit(dir, 'RED.txt', 'fix the tests');
+  check((await train(dir, ['--push'], env).done).code === 0, 'Fix danach normal released');
+  const s4 = await state();
+  check(await until(async () => (await good()).commit === s4.commit, 240), `Fix ${s4.version} ist geprüft`);
+  await idle();
+}
+
+async function scenarioFastPath() {
+  console.log('\n14. Push und Bau gleichzeitig (Haupt-Checkout als Release-Klon)');
+  const main = path.join(TMP, 'main');
+  // no busy check here: scenario 11 leaves one on main, and with one the train deliberately takes the normal road
+  const env = { RELEASE_CLONE_DIR: fwd(main), RELEASE_TRAIN_BUSY_CHECK: '' };
+  const state = async () => JSON.parse((await remote(`cat ${REMOTE}/.release-state-test.json`)) || '{}');
+  const originTip = () => sh('git rev-parse main', path.join(TMP, 'origin.git'));
+  const tags = () => sh('git tag -l "v*"', path.join(TMP, 'origin.git')).split('\n').filter(Boolean);
+  const dir = agent('fast');
+  commit(dir, 'fast1.txt', '1\n', 'fast one');
+  const r1 = await train(dir, ['--push'], env).done;   // first run here also stamps node_modules of the main checkout
+  const s1 = await state();
+  check(r1.code === 0 && /⚡ Train is free/.test(r1.out) && (r1.out.match(/🚂 Driving/g) || []).length === 1, 'Schnellweg: Sperre zuerst, ein Bau');
+  check(s1.commit === originTip() && s1.commit === sh('git rev-parse HEAD', dir), 'live = gepushte Spitze von main');
+  check(tags().includes(`v${s1.version}`), `Tag v${s1.version} liegt auf origin`);
+  // the push fails once (stand-in for losing the race to another agent)
+  const hook = path.join(main, '.git', 'hooks', 'pre-push');
+  fs.writeFileSync(path.join(TMP, 'fail-push-once'), '');
+  fs.writeFileSync(hook, `#!/bin/sh\nif [ -e "${fwd(path.join(TMP, 'fail-push-once'))}" ]; then rm -f "${fwd(path.join(TMP, 'fail-push-once'))}"; exit 1; fi\nexit 0\n`, { mode: 0o755 });
+  commit(dir, 'fast2.txt', '2\n', 'fast two');
+  const n0 = tags().length;
+  const r2 = await train(dir, ['--push'], env).done;
+  fs.rmSync(hook, { force: true });
+  const s2 = await state();
+  check(r2.code === 0 && /lost the race/.test(r2.out) && /taking the normal road/.test(r2.out), 'verlorener Push: Bau verworfen, normaler Weg');
+  check(s2.commit === originTip() && s2.commit === sh('git rev-parse HEAD', dir) && compareVersions(s2.version, s1.version) > 0, `danach live: ${s2.version} = Spitze von main`);
+  check(tags().length === n0 + 1, 'genau ein neuer Tag (der des verworfenen Baus ist zurückgenommen)');
+}
+
 async function main() {
   const t0 = Date.now();
   try {
@@ -408,6 +482,8 @@ async function main() {
     if (want(10)) await timed(scenarioBusy);
     if (want(11)) await timed(scenarioBusyFromMain);
     if (want(12)) await timed(scenarioVersionTaken);
+    if (want(13)) await timed(scenarioValidateAfter);
+    if (want(14)) await timed(scenarioFastPath);
   } finally {
     if (process.env.KEEP !== '1') {
       await remote(`rm -rf ${REMOTE}`).catch(() => {});

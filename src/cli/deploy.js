@@ -34,7 +34,9 @@ export async function runDeploy(bootstrap) {
   const remoteBase = `${REMOTE_BASE_PATH}${target}`;
 
   log(`🔐 Connecting to server (${target})...`);
-  const ssh = await connectFromEnv(ENV_FILE);
+  // v0.9.3: the train hands in the connection its lock already holds (one SSH handshake less); it stays open
+  const own = !bootstrap.ssh;
+  const ssh = bootstrap.ssh || await connectFromEnv(ENV_FILE);
   // v0.8.0: a direct deploy (npm run deploy / release.js) is refused in train projects; the train passes viaTrain
   if (!bootstrap.viaTrain) {
     try { await assertNotTrainProject(ssh, REMOTE_BASE_PATH, target); } catch (e) { ssh.dispose(); throw e; }
@@ -52,7 +54,7 @@ export async function runDeploy(bootstrap) {
       let remoteVersion = null;
       try { remoteVersion = JSON.parse(r.stdout).version; } catch { /* nothing deployed yet or no version file */ }
       if (remoteVersion && compareVersions(remoteVersion, localVersion) > 0) {
-        ssh.dispose();
+        if (own) ssh.dispose();
         throw new Error(`Server already runs ${remoteVersion} in ${dir}, newer than this release ${localVersion} — ` +
           'someone else released in the meantime. Pull, rebase and release again (RELEASE_FORCE=1 overrides).');
       }
@@ -89,7 +91,12 @@ export async function runDeploy(bootstrap) {
         const tarBin = process.platform === 'win32'
           ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
           : 'tar';
-        execSync(`"${tarBin}" -czf "${localTar}" -C "${item.path}" .`, { stdio: 'inherit' });
+        // v0.9.3: fastest gzip level — a web bundle is mostly images and minified code; level 1 packs it several
+        // times faster than the default and the archive is only a few percent larger (NAKPortal: 17.6 vs 17.1 MB)
+        const pack = process.platform === 'win32'
+          ? `"${tarBin}" -c --gzip --options gzip:compression-level=1 -f "${localTar}" -C "${item.path}" .`
+          : `tar -I 'gzip -1' -cf "${localTar}" -C "${item.path}" .`;
+        execSync(pack, { stdio: 'inherit' });
 
         log('🧪 Permission check (parent dir writable, remote tar present)...');
         const permRes = await ssh.execCommand(
@@ -199,7 +206,7 @@ export async function runDeploy(bootstrap) {
       }
     }
   } finally {
-    ssh.dispose();
+    if (own) ssh.dispose();
   }
 
   log(`🚀 Deployment to ${target} completed.`);
