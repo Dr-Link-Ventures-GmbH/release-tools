@@ -449,9 +449,11 @@ async function scenarioFastPath() {
   check(s1.commit === originTip() && s1.commit === sh('git rev-parse HEAD', dir), 'live = gepushte Spitze von main');
   check(tags().includes(`v${s1.version}`), `Tag v${s1.version} liegt auf origin`);
   // the push fails once (stand-in for losing the race to another agent)
-  const hook = path.join(main, '.git', 'hooks', 'pre-push');
-  fs.writeFileSync(path.join(TMP, 'fail-push-once'), '');
-  fs.writeFileSync(hook, `#!/bin/sh\nif [ -e "${fwd(path.join(TMP, 'fail-push-once'))}" ]; then rm -f "${fwd(path.join(TMP, 'fail-push-once'))}"; exit 1; fi\nexit 0\n`, { mode: 0o755 });
+  // the train pushes with --no-verify (0.9.4), so origin itself refuses: once, and only the branch, not the tag
+  const hook = path.join(TMP, 'origin.git', 'hooks', 'pre-receive');
+  const marker = fwd(path.join(TMP, 'fail-push-once'));
+  fs.writeFileSync(marker, '');
+  fs.writeFileSync(hook, `#!/bin/sh\nwhile read old new ref; do\n  if [ "$ref" = "refs/heads/main" ] && [ -e "${marker}" ]; then rm -f "${marker}"; exit 1; fi\ndone\nexit 0\n`, { mode: 0o755 });
   commit(dir, 'fast2.txt', '2\n', 'fast two');
   const n0 = tags().length;
   const r2 = await train(dir, ['--push'], env).done;
