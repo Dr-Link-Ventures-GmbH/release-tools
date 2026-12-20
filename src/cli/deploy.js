@@ -12,6 +12,7 @@ import fs from 'fs';
 import os from 'os';
 import { execSync } from 'child_process';
 import { connectFromEnv } from '../core/ssh.js';
+import { packDir } from '../core/pack.js';
 import { compareVersions, assertNotTrainProject } from '../core/release-lock.js';
 import { pathToFileURL } from 'url';
 import loadProjectBootstrap from '../core/load-project-bootstrap.js';
@@ -86,17 +87,18 @@ export async function runDeploy(bootstrap) {
 
         log(`📦 Packing ${item.path} ...`);
         const localTar = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-')), `${base}.tgz`);
-        // On Windows, Git Bash's GNU tar parses "C:\..." as host:path
-        // ("Cannot connect to C"). The bundled bsdtar handles drive letters.
-        const tarBin = process.platform === 'win32'
-          ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
-          : 'tar';
-        // v0.9.3: fastest gzip level — a web bundle is mostly images and minified code; level 1 packs it several
-        // times faster than the default and the archive is only a few percent larger (NAKPortal: 17.6 vs 17.1 MB)
-        const pack = process.platform === 'win32'
-          ? `"${tarBin}" -c --gzip --options gzip:compression-level=1 -f "${localTar}" -C "${item.path}" .`
-          : `tar -I 'gzip -1' -cf "${localTar}" -C "${item.path}" .`;
-        execSync(pack, { stdio: 'inherit' });
+        // v0.9.5: packed in Node (core/pack.js) — Windows' tar.exe took 9–10 s for a bundle built a moment ago.
+        // RELEASE_PACK=tar brings the system tar back (bsdtar on Windows: Git Bash's GNU tar reads "C:\..." as host:path).
+        if (process.env.RELEASE_PACK === 'tar') {
+          const tarBin = process.platform === 'win32'
+            ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+            : 'tar';
+          execSync(process.platform === 'win32'
+            ? `"${tarBin}" -c --gzip --options gzip:compression-level=1 -f "${localTar}" -C "${item.path}" .`
+            : `tar -I 'gzip -1' -cf "${localTar}" -C "${item.path}" .`, { stdio: 'inherit' });
+        } else {
+          await packDir(item.path, localTar);
+        }
 
         log('🧪 Permission check (parent dir writable, remote tar present)...');
         const permRes = await ssh.execCommand(

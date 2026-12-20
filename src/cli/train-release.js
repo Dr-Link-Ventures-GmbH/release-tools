@@ -90,6 +90,10 @@
 //     is deployed before the push has succeeded; a push that loses the race to another agent throws the build
 //     away and takes the normal road (rebase again, push, ride or drive). Not with blackout or busyCheck.
 //     RELEASE_TRAIN_FAST=0 switches it off.
+// v0.9.5 — the deploy archive is packed in Node (core/pack.js; Windows' tar.exe needed 9–10 s for a fresh bundle),
+//   and the fast path starts without a fetch: the caller rebases onto the origin/<branch> this repository already
+//   knows and lets the push decide — a branch that moved in the meantime refuses the push, the build is thrown
+//   away and the normal road (fetch, rebase, push, ride or drive) takes over.
 // v0.9.4 — the train pushes the branch with --no-verify: it is the gate itself (validateCmd, before or after the
 //   deploy), and a pre-push hook that runs the whole test suite (NAKPortal: 3 min) made every release wait twice.
 //   RELEASE_VALIDATE_MODE=before|after overrides, RELEASE_VALIDATE_DIR moves the validation worktree.
@@ -396,7 +400,15 @@ async function runTrain(agentDir, target, forcePush) {
   // worktrees share one repository with the release clone's driver: a concurrent fetch can hit a ref lock — retry
   // v0.9.3: the first SSH connection opens while git fetches, rebases and pushes
   let early = connectFromEnv(b.ENV_FILE).catch(() => null);
-  if (!inClone) await retry(() => run(`git fetch -q origin ${branch}`, agentDir), 'fetch');
+  // v0.9.5: the fast path does without this fetch (about 2 s) — see below; everything else fetches first
+  const pushing = !inClone && !opt('sha') && !flag('latest') && (forcePush || flag('push'));
+  const fastOk = pushing && process.env.RELEASE_TRAIN_FAST !== '0' && !LOCAL && !BLACKOUT.length && !BUSY_CHECK
+    && shTry(`git rev-parse -q --verify refs/remotes/origin/${branch}`, agentDir) !== null
+    && !isAncestor(sh('git rev-parse HEAD', agentDir), `origin/${branch}`, agentDir)
+    && shTry(`git cat-file -e ${sh('git rev-parse HEAD', agentDir)}`, cloneDir) !== null;   // the clone shares this repository
+  let fetched = false;
+  const fetchOnce = async () => { if (!fetched && !inClone) { await retry(() => run(`git fetch -q origin ${branch}`, agentDir), 'fetch'); fetched = true; } };
+  if (!fastOk) await fetchOnce();
   let want = opt('sha') ? sh(`git rev-parse ${opt('sha')}`, gitDir) : null;
   if (!want && (flag('latest') || inClone)) want = sh(`git ls-remote origin refs/heads/${branch}`, gitDir).split(/\s/)[0];
   if (!want) {
@@ -411,8 +423,8 @@ async function runTrain(agentDir, target, forcePush) {
         return Object.assign(new Error(`Rebase onto origin/${branch} has conflicts — resolve them in ${agentDir}, commit, then run again.`), { fatal: true });
       };
       // v0.9.3 fast path: lock first, then push and build at the same time
-      let fresh = true;   // origin/<branch> was fetched a moment ago
-      if (process.env.RELEASE_TRAIN_FAST !== '0' && !LOCAL && !BLACKOUT.length && !BUSY_CHECK) {
+      let fresh = fetched;   // origin/<branch> was fetched a moment ago
+      if (fastOk) {
         try { run(`git rebase -q origin/${branch}`, agentDir); } catch (e) { throw rebaseConflict(e); }
         const mine = sh('git rev-parse HEAD', agentDir);
         const ssh = shTry(`git cat-file -e ${mine}`, cloneDir) !== null ? await early : null;   // the clone must see the commit
@@ -431,7 +443,6 @@ async function runTrain(agentDir, target, forcePush) {
             }
             finally { await pushed; await r.lock.release(); }
             if (liveTip && isAncestor(mine, liveTip, agentDir)) { log(`✅ ${mine.slice(0, 7)} is live on ${target}.`); return; }
-            fresh = false;
           } else if (r.held) { ssh.dispose(); }
           else { try { ssh.dispose(); } catch { /* broken connection */ } }
         }

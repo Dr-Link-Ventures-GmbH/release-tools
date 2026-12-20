@@ -29,6 +29,7 @@
 //  14. push and build at the same time (0.9.3): with the main checkout as release clone the caller takes the lock,
 //      pushes in the background and builds its own commit meanwhile; a push that fails throws that build away,
 //      nothing of it goes live, and the normal road releases the commit
+//  (1 also checks the deploy archive packed in Node, 0.9.5: long paths, spaces/umlauts, empty directories)
 // Everything is removed afterwards (temp dir, remote dir) unless KEEP=1.
 import { execSync, spawn } from 'node:child_process';
 import http from 'node:http';
@@ -121,6 +122,9 @@ async function setup() {
     "if (fs.existsSync('PAUSE_BUILD')) await new Promise((r) => setTimeout(r, 25_000));",
     "const v = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;",
     "fs.mkdirSync('dist', { recursive: true }); fs.writeFileSync('dist/index.txt', v + '\\n');",
+    // 0.9.5 (own packer): a path longer than a tar header field, a name with a space and an umlaut, an empty directory
+    "fs.mkdirSync('dist/deep/' + 'd'.repeat(90) + '/sub', { recursive: true }); fs.mkdirSync('dist/empty', { recursive: true });",
+    "fs.writeFileSync('dist/deep/' + 'd'.repeat(90) + '/sub/' + 'x'.repeat(120) + '.txt', 'long\\n'); fs.writeFileSync('dist/deep/mit leerzeichen ü.txt', 'umlaut\\n');",
     // which repo content went live (rollback check)
     "fs.writeFileSync('dist/files.txt', fs.readdirSync('.').filter((n) => n.endsWith('.txt')).sort().join('\\n') + '\\n');",
   ].join('\n'));
@@ -168,6 +172,8 @@ async function scenarioParallel() {
   check(!/^release v/m.test(subjects), 'kein Release-Commit auf main');
   check(sh('git tag -l "v*"', path.join(TMP, 'origin.git')).split('\n').filter(Boolean).length === n, 'ein Tag je Build');
   check(fs.existsSync(path.join(TMP, '_release', 'proj', '.env.test')), 'ignorierte Konfiguration in den Klon kopiert');
+  const packed = await remote(`cd ${REMOTE}/test/dist && cat deep/${'d'.repeat(90)}/sub/${'x'.repeat(120)}.txt && cat 'deep/mit leerzeichen ü.txt' && test -d empty && echo dir-ok && stat -c %A index.txt`);
+  check(packed.replace(/\s+/g, ' ') === 'long umlaut dir-ok -rw-r--r--', 'eigener Packer: langer Pfad, Leerzeichen/Umlaut, leerer Ordner, lesbar für den Webserver');
 }
 
 async function scenarioKilledDriver() {
