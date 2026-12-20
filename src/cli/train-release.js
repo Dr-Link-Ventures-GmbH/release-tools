@@ -90,6 +90,9 @@
 //     is deployed before the push has succeeded; a push that loses the race to another agent throws the build
 //     away and takes the normal road (rebase again, push, ride or drive). Not with blackout or busyCheck.
 //     RELEASE_TRAIN_FAST=0 switches it off.
+// v0.9.6 — delta deploy (cli/deploy.js, core/delta.js): only new or changed files are uploaded, the server builds the
+//   new directory from hard links to the live one and the result is verified there by checksum; any doubt means a
+//   full upload as before. RELEASE_DELTA=0 switches it off.
 // v0.9.5 — the deploy archive is packed in Node (core/pack.js; Windows' tar.exe needed 9–10 s for a fresh bundle),
 //   and the fast path starts without a fetch: the caller rebases onto the origin/<branch> this repository already
 //   knows and lets the push decide — a branch that moved in the meantime refuses the push, the build is thrown

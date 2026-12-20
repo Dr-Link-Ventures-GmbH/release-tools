@@ -30,6 +30,8 @@
 //      pushes in the background and builds its own commit meanwhile; a push that fails throws that build away,
 //      nothing of it goes live, and the normal road releases the commit
 //  (1 also checks the deploy archive packed in Node, 0.9.5: long paths, spaces/umlauts, empty directories)
+//  15. delta deploy (0.9.6): the second release uploads only changed files, staging is built from hard links and
+//      verified on the server; a file changed behind the deploy's back makes it upload everything again
 // Everything is removed afterwards (temp dir, remote dir) unless KEEP=1.
 import { execSync, spawn } from 'node:child_process';
 import http from 'node:http';
@@ -470,6 +472,33 @@ async function scenarioFastPath() {
   check(tags().length === n0 + 1, 'genau ein neuer Tag (der des verworfenen Baus ist zurückgenommen)');
 }
 
+async function scenarioDelta() {
+  console.log('\n15. Nur geänderte Dateien hochladen, auf dem Server geprüft');
+  const main = path.join(TMP, 'main');
+  const env = { RELEASE_CLONE_DIR: fwd(main), RELEASE_TRAIN_BUSY_CHECK: '' };
+  const files = async () => remote(`cat ${REMOTE}/test/dist/files.txt`);
+  const umlaut = async () => remote(`cat '${REMOTE}/test/dist/deep/mit leerzeichen ü.txt'`);
+  const dir = agent('delta');
+  commit(dir, 'delta1.txt', '1\n', 'delta one');
+  const r1 = await train(dir, ['--push'], env).done;   // writes the manifest (the deploy before may have had none)
+  check(r1.code === 0 && (await remote(`test -s ${REMOTE}/test/.deploy-manifest-dist.json && echo ja`)) === 'ja', 'Release schreibt das Verzeichnis der ausgelieferten Dateien');
+  const inode = await remote(`stat -c %i '${REMOTE}/test/dist/deep/mit leerzeichen ü.txt'`);
+  removeAndCommit(dir, 'delta1.txt', 'delta one away');
+  commit(dir, 'delta2.txt', '2\n', 'delta two');
+  const r2 = await train(dir, ['--push'], env).done;
+  const m = r2.out.match(/Delta: (\d+) of (\d+) files changed/);
+  check(r2.code === 0 && m && Number(m[1]) < Number(m[2]) && /Staging verified on the server/.test(r2.out), `nur geänderte Dateien hochgeladen (${m ? `${m[1]} von ${m[2]}` : 'kein Delta'}), Ergebnis auf dem Server geprüft`);
+  const f2 = await files();
+  check(f2.includes('delta2.txt') && !f2.includes('delta1.txt') && (await remote(`cat ${REMOTE}/test/dist/index.txt`)) === JSON.parse(await remote(`cat ${REMOTE}/.release-state-test.json`)).version, 'Inhalt stimmt: neu da, altes weg, Version aktuell');
+  check((await remote(`stat -c %i '${REMOTE}/test/dist/deep/mit leerzeichen ü.txt'`)) === inode && (await umlaut()) === 'umlaut' && (await remote(`test -d ${REMOTE}/test/dist/empty && echo ja`)) === 'ja', 'unveränderte Datei wurde nicht neu übertragen, leerer Ordner bleibt');
+  // somebody edits a file on the server: the next delta must not trust what is there
+  await remote(`echo manipuliert >> '${REMOTE}/test/dist/deep/mit leerzeichen ü.txt'`);
+  commit(dir, 'delta3.txt', '3\n', 'delta three');
+  const r3 = await train(dir, ['--push'], env).done;
+  check(r3.code === 0 && /does not match the build/.test(r3.out) && /uploading everything/.test(r3.out), 'auf dem Server veränderte Datei: Delta verworfen, alles neu hochgeladen');
+  check((await umlaut()) === 'umlaut' && (await files()).includes('delta3.txt'), 'danach ist der Inhalt wieder der gebaute');
+}
+
 async function main() {
   const t0 = Date.now();
   try {
@@ -492,6 +521,7 @@ async function main() {
     if (want(12)) await timed(scenarioVersionTaken);
     if (want(13)) await timed(scenarioValidateAfter);
     if (want(14)) await timed(scenarioFastPath);
+    if (want(15)) await timed(scenarioDelta);
   } finally {
     if (process.env.KEEP !== '1') {
       await remote(`rm -rf ${REMOTE}`).catch(() => {});

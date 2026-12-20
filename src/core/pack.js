@@ -53,8 +53,9 @@ function paxRecord(key, value) {
 
 const pad = (n) => Buffer.alloc((BLOCK - (n % BLOCK)) % BLOCK);
 
-/** Packs the CONTENT of `dir` (like `tar -C dir .`) into `outFile` (.tgz). Resolves with { files, bytes }. */
-export async function packDir(dir, outFile, { level = 1 } = {}) {
+/** Packs the CONTENT of `dir` (like `tar -C dir .`) into `outFile` (.tgz). Resolves with { files, bytes }.
+ *  `only`: Set of relative paths ("a/b.js") — pack just these files, plus empty directories. */
+export async function packDir(dir, outFile, { level = 1, only = null } = {}) {
   const gz = zlib.createGzip({ level });
   const out = fs.createWriteStream(outFile);
   gz.pipe(out);
@@ -84,9 +85,12 @@ export async function packDir(dir, outFile, { level = 1 } = {}) {
       const r = rel ? `${rel}/${n}` : n;
       const st = fs.statSync(a);   // follows symlinks
       if (st.isDirectory()) {
-        await entry(`${r}/`, st, '5');
+        // a delta archive is unpacked over an existing tree with --unlink-first, which refuses a directory that
+        // has content: only empty directories are written there (the others come with their files)
+        if (!only || fs.readdirSync(a).length === 0) await entry(`${r}/`, st, '5');
         await walk(a, r);
       } else if (st.isFile()) {
+        if (only && !only.has(r)) continue;   // v0.9.6 delta deploy: unchanged files stay on the server
         const data = fs.readFileSync(a);
         await entry(r, { ...st, size: data.length, mode: st.mode, mtimeMs: st.mtimeMs }, '0');
         await write(data);
