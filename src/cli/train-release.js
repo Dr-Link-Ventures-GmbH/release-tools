@@ -90,6 +90,12 @@
 //     is deployed before the push has succeeded; a push that loses the race to another agent throws the build
 //     away and takes the normal road (rebase again, push, ride or drive). Not with blackout or busyCheck.
 //     RELEASE_TRAIN_FAST=0 switches it off.
+// v0.9.8 — no more console windows from the validator (Windows). It is started detached so that it survives the
+//   release command — and a detached process has NO console, so every command it ran (git, npm install, the
+//   validation itself) got a new one, which Windows 11 shows as a Windows Terminal window: with several agents
+//   releasing, windows titled "Terminal" / "npm" popped up on the desktop every minute (20.12.2026). Now the
+//   detached process only starts one worker with a hidden console (windowsHide) and waits for it; everything the
+//   worker runs inherits that console. (A worker alone, not detached, does not survive the release command.)
 // v0.9.7 — the validator after a release runs at the lowest process priority.
 // v0.9.6 — delta deploy (cli/deploy.js, core/delta.js): only new or changed files are uploaded, the server builds the
 //   new directory from hard links to the live one and the result is verified there by checksum; any doubt means a
@@ -874,6 +880,14 @@ async function main() {
   const branchArg = opt('branch') || positionals[1] || null;
   if (!target) throw new Error('Usage: release-train <target> [<branch>] [--push] [--sha=<commit>] [--latest]');
   const callerDir = process.cwd();
+  // v0.9.8: on Windows the detached validator process (no console) hands over to a worker that owns a hidden console —
+  // before anything here runs a command (even one git call would open a window)
+  if (flag('validate-after') && process.platform === 'win32' && !flag('validate-worker')) {
+    const code = await new Promise((resolve) => spawn(process.execPath, [fileURLToPath(import.meta.url), ...args, '--validate-worker'],
+      { cwd: callerDir, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'], env: process.env })
+      .on('error', () => resolve(1)).on('close', (c) => resolve(c ?? 1)));
+    process.exit(code);
+  }
   // not on the deploy server and not inside the release clone: both update their node_modules themselves while driving
   if (!LOCAL && !(() => { try { return path.resolve(cloneDirFor(callerDir)) === path.resolve(callerDir); } catch { return false; } })()) assertNotStale(callerDir);
   BLACKOUT = parseBlackout(process.env.RELEASE_TRAIN_BLACKOUT ?? trainConfig(callerDir).blackout);
