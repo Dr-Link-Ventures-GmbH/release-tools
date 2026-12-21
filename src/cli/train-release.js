@@ -90,6 +90,23 @@
 //     is deployed before the push has succeeded; a push that loses the race to another agent throws the build
 //     away and takes the normal road (rebase again, push, ride or drive). Not with blackout or busyCheck.
 //     RELEASE_TRAIN_FAST=0 switches it off.
+// v0.10.0 — hardening after a code review (20.12.2026). Nothing new for the good case, three holes closed:
+//   LOCK (core/release-lock.js): the lock has an owner token. Long commands under the lock (fetch, npm install, build)
+//     run with spawn instead of execSync, so the heartbeat keeps beating — before, a build blocked the event loop and
+//     after 3 minutes a waiter could break the lock of a living driver. The driver asks "still mine?" before it
+//     deploys, and the deploy's swap command carries the same test, so a driver that lost its lock (lid closed, lock
+//     broken) puts nothing live; it lets the new driver go and rides along. Network git calls have a time limit
+//     (RELEASE_GIT_TIMEOUT_SEC, default 180), install and build too (RELEASE_INSTALL_TIMEOUT_MIN 30,
+//     RELEASE_BUILD_TIMEOUT_MIN 120).
+//   VALIDATOR: it can no longer fail silently — its local lock needs a sign of life (not just a pid), the validation
+//     has a time limit (RELEASE_VALIDATE_TIMEOUT_MIN, default 30: no verdict, no rollback, Slack 🟠), and whatever
+//     makes it stop is reported to Slack. A red run is repeated once before production is taken back (red/green =
+//     Slack 🟡, no rollback). The validated mark never goes back to an older commit.
+//   AFTER A ROLLBACK the release state carries a gate: until a release has passed, validation runs BEFORE the deploy
+//     again (as with validateMode 'before'). Otherwise the next push of another agent — which still contains the red
+//     commit — went live and was rolled back again, on and on. A rollback (automatic or by hand) also resets the
+//     validated mark to what it put live, so the automat never returns to a state a human has discarded, and
+//     --rollback without a version takes the release that was live before (state.recent), not just the highest tag.
 // v0.9.9 — fewer process starts. On Windows every git call costs 80–100 ms, and a release made about thirty of them
 //   before the build began, many twice (the same HEAD, the same common dir, the same ancestor test): results are
 //   kept, checkout + reset is one command, the release commit needs no status and no rev-parse, build.info is
@@ -163,6 +180,40 @@ const run = (cmd, cwd, env) => traced(cmd, () => execSync(cmd, { cwd, stdio: ['i
 const t = () => new Date().toLocaleTimeString('de-DE');
 const log = (...a) => console.log(`[${t()}]`, ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const GIT_TIMEOUT_MS = Number(process.env.RELEASE_GIT_TIMEOUT_SEC || 180) * 1000;
+const INSTALL_TIMEOUT_MS = Number(process.env.RELEASE_INSTALL_TIMEOUT_MIN || 30) * 60_000;
+const BUILD_TIMEOUT_MS = Number(process.env.RELEASE_BUILD_TIMEOUT_MIN || 120) * 60_000;
+/** A git call that talks to the network, with a time limit (a credential prompt nobody sees must not hang a release). */
+const runNet = (cmd, cwd) => traced(cmd, () => execSync(cmd, { cwd, stdio: ['ignore', 'inherit', 'inherit'], ...(GIT_TIMEOUT_MS > 0 ? { timeout: GIT_TIMEOUT_MS } : {}) }));
+/** Stops a child started with TREE (below) and everything it started. */
+function killTree(pid) {
+  try {
+    if (process.platform === 'win32') execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore', windowsHide: true });
+    else process.kill(-pid, 'SIGKILL');   // the whole process group: with shell: true the work is done by grandchildren
+  } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* gone already */ } }
+}
+/** spawn options for a child that killTree can stop completely (POSIX: its own process group) */
+const TREE = process.platform === 'win32' ? { windowsHide: true } : { detached: true };
+const limitTimer = (ms, fn) => (ms > 0 ? setTimeout(fn, ms) : null);   // 0 = no limit
+/** A long command WITHOUT blocking the event loop — the release lock's heartbeat has to keep running — and with a
+ *  time limit (0 = none). Output goes where ours goes. */
+function runAsync(cmd, cwd, env, { timeoutMs = 0 } = {}) {
+  return new Promise((resolve, reject) => {
+    const t = Date.now();
+    let timedOut = false;
+    const child = spawn(cmd, { cwd, shell: true, ...TREE, stdio: ['ignore', 'inherit', 'inherit'], env: env ? { ...process.env, ...env } : process.env });
+    const timer = limitTimer(timeoutMs, () => { timedOut = true; killTree(child.pid); });
+    child.on('error', (e) => { clearTimeout(timer); reject(e); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (TRACE) console.log(`   ⏱ +${String(t - T0).padStart(5)} ${String(Date.now() - t).padStart(5)} ms  ${cmd.slice(0, 110)}`);
+      if (timedOut) reject(new Error(`Stopped after ${Math.round(timeoutMs / 1000)} s (time limit): ${cmd.slice(0, 100)}`));
+      else if (code === 0) resolve();
+      else reject(new Error(`Command failed (exit ${code}): ${cmd.slice(0, 160)}`));
+    });
+  });
+}
 async function retry(fn, what, n = 4) {
   for (let i = 1; ; i++) {
     try { return fn(); } catch (e) { if (i >= n) throw e; log(`↻ ${what} failed (attempt ${i}) — retrying`); await sleep(3000 * i); }
@@ -296,17 +347,22 @@ async function writeState(ssh, b, target, patch) {
 }
 
 /** Driver: build the current tip in the release clone and deploy it. Runs only while holding the lock. */
-async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = null } = {}) {
+async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = null, lock = null } = {}) {
   let b = b0;
   const branch = b.REPO_BRANCH;
   // v0.9.3 fast path: build the caller's own rebased commit while its push to the branch is still on its way
   // (no fetch — the version also counts from the release state, and a taken tag makes the driver build again)
-  if (!ownTip) run(LOCAL ? 'git fetch origin --tags --force --quiet' : 'git fetch origin --tags --force --prune --quiet', cloneDir);
+  if (!ownTip) await runAsync(LOCAL ? 'git fetch origin --tags --force --quiet' : 'git fetch origin --tags --force --prune --quiet', cloneDir, null, { timeoutMs: GIT_TIMEOUT_MS });
   // one command for "check the branch out and put it exactly there" (was checkout -f + reset --hard)
   run(`git checkout -q -f -B ${branch} ${ownTip || `origin/${branch}`}`, cloneDir);
   const pushLost = async () => {
     if (!pushed || await pushed) return;
     throw Object.assign(new Error(`Push of ${ownTip.slice(0, 7)} lost the race to another agent — nothing was deployed`), { pushLost: true });
+  };
+  // v0.10.0: still the owner of the release lock? (taken over while this machine slept or was stuck)
+  const lockLost = async () => {
+    if (!lock || await lock.stillMine()) return;
+    throw Object.assign(new Error('The release lock was taken over by another driver while this one built — nothing was deployed'), { lockLost: true });
   };
   const tip = ownTip || sh('git rev-parse HEAD', cloneDir);
   // the project bootstrap may have changed with the commits just pulled (deploy items, secrets): load it fresh
@@ -330,7 +386,7 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
   if (want !== have) {
     log('📦 Lockfile changed — npm install');
     // npm install, not npm ci: ci wipes node_modules first, and riders load the project bootstrap from there
-    run('npm install --no-audit --no-fund', cloneDir);
+    await runAsync('npm install --no-audit --no-fund', cloneDir, null, { timeoutMs: INSTALL_TIMEOUT_MS });
     fs.writeFileSync(stamp, want);
   }
 
@@ -343,7 +399,10 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
   while (tags.includes(version)) version = calverNext(version);
   log(`🚂 Driving ${version} = ${tip.slice(0, 7)}${state.version ? ` (live: ${state.version})` : ''}`);
   const validateCmd = process.env.RELEASE_VALIDATE_CMD || b.VALIDATE_CMD;
-  const after = !!validateCmd && validateMode(b) === 'after';
+  // v0.10.0: after a rollback the gate is closed — validation in front of the deploy until a release has passed
+  const gated = !!state.gate && !!validateCmd && validateMode(b) === 'after';
+  const after = !!validateCmd && validateMode(b) === 'after' && !gated;
+  if (gated) log(`🚧 Gate closed since the rollback of ${state.gate.from || 'the last release'}: this release is validated BEFORE it goes live.`);
   let tagPush = null;
   // last live commit for diff-scoped validation (release tags sit on side commits, `git describe` can't see them)
   const prevEnv = state.commit ? { RELEASE_PREV_COMMIT: String(state.commit) } : {};
@@ -357,29 +416,28 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
     catch (e) { if (sh('git status --porcelain --untracked-files=no', cloneDir)) throw e; }
     let validation = null;
     if (validateCmd && !after) {
-      log(`🧪 Validation in parallel: ${validateCmd}`);
-      validation = new Promise((res, rej) => spawn(validateCmd, { cwd: cloneDir, shell: true, stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, ...prevEnv } })
-        .on('close', (c) => (c === 0 ? res() : rej(new Error(`Validation failed (${validateCmd}, exit ${c})`)))));
+      log(`🧪 Validation in parallel${gated ? ' (gate)' : ''}: ${validateCmd}`);
+      validation = runAsync(validateCmd, cloneDir, prevEnv, { timeoutMs: Number(process.env.RELEASE_VALIDATE_TIMEOUT_MIN || 30) * 60_000 })
+        .catch((e) => { throw new Error(`Validation failed (${validateCmd}): ${e.message}`); });
       validation.catch(() => {});
     }
     // v0.9.3: reserve the version while the build runs — a tag push never collides with pushes to the branch
     run(`git tag v${version}`, cloneDir);   // HEAD: the release commit, or the tip when there was nothing to commit
     tagPush = pushTagAsync(version, cloneDir);
-    run('npm run build', cloneDir, { BUILD_TARGET: target, ...prevEnv });
+    await runAsync('npm run build', cloneDir, { BUILD_TARGET: target, ...prevEnv }, { timeoutMs: BUILD_TIMEOUT_MS });
     if (validation) await validation;
     writeBuildInfo(cloneDir, b.DIST_DIR, { version, branch, tip });
   } catch (e) {
     // the number belongs to a build that never went live: take the tag back (best effort), nobody rolls back to it
-    const dropTag = async () => { if (tagPush) { const there = await tagPush.then(() => true, () => false); shTry(`git tag -d v${version}`, cloneDir); if (there && !LOCAL) shTry(`git push -q --no-verify origin :refs/tags/v${version}`, cloneDir); } };
-    await dropTag();
+    if (tagPush) await dropTag(version, cloneDir, await tagPush.then(() => true, () => false));
     await pushLost();   // the commit never reached the branch: not a broken main, no failure record
     await writeState(ssh, b, target, { failed: { commit: tip, version, host: os.hostname(), at: new Date().toISOString(), error: String(e.message).slice(0, 300) } });
     await notify(`🔴 ${label(cloneDir, target)}: Build von main \`${tip.slice(0, 7)}\` fehlgeschlagen (${os.hostname()}).\n> ${String(e.message).slice(0, 300)}\nMitfahrer stoppen, bis ein Fix gepusht ist; live bleibt ${state.version || 'der bisherige Stand'}.`);
     throw e;
   }
 
-  try { await pushLost(); }
-  catch (e) { await tagPush.catch(() => {}); shTry(`git tag -d v${version}`, cloneDir); if (!LOCAL) shTry(`git push -q --no-verify origin :refs/tags/v${version}`, cloneDir); throw e; }
+  try { await pushLost(); await lockLost(); }
+  catch (e) { await dropTag(version, cloneDir, await tagPush.then(() => true, () => false)); throw e; }
   await tagPush;   // throws versionTaken when another train took the number meanwhile — nothing is deployed then
 
   // v0.8.6: a job may have started on the server while we built (model release) — the deploy restarts the service
@@ -390,18 +448,28 @@ async function drive(ssh, b0, cloneDir, target, { tip: ownTip = null, pushed = n
     if (Date.now() - t0 > MAX_BUSY()) throw new Error(`Server still busy after ${Math.round(MAX_BUSY() / 60_000)} min (${busy}); ${version} is built and tagged but not deployed. RELEASE_IGNORE_BUSY=1 deploys anyway.`);
     await sleep(POLL_MS);
   }
-  try { await runDeploy({ ...b, viaTrain: true, ssh, packageJson: { ...pkg, version } }); }
+  try { await runDeploy({ ...b, viaTrain: true, ssh, swapGuard: lock?.guard, packageJson: { ...pkg, version } }); }
   catch (e) {
+    if (e.lockLost) { await dropTag(version, cloneDir, true); throw e; }   // nothing went live and another driver is at work: not a failed deploy
     await notify(`🔴 ${label(cloneDir, target)}: Deploy von ${version} (\`${tip.slice(0, 7)}\`) fehlgeschlagen (${os.hostname()}).\n> ${String(e.message).slice(0, 300)}\nDer nächste Release-Aufruf versucht es erneut.`);
     throw e;
   }
-  await writeState(ssh, b, target, { commit: tip, version, deployedAt: new Date().toISOString(), host: os.hostname(), failed: null, recent: recentOf(state, version, tip) });
+  await writeState(ssh, b, target, { commit: tip, version, deployedAt: new Date().toISOString(), host: os.hostname(), failed: null, recent: recentOf(state, version, tip), ...(gated ? { gate: null } : {}) });
+  if (gated) {
+    // it passed in front of the deploy: the gate opens again, and this is the validated state now
+    await ssh.execCommand(`printf %s ${q(JSON.stringify({ commit: tip, version, at: new Date().toISOString(), host: os.hostname(), gate: 'passed before the deploy' }))} > ${q(validatedPath(b, target))}`);
+    log(`🚧 Gate open again — ${version} passed; the next releases are validated after going live.`);
+  }
   if (state.failed) await notify(`🟢 ${label(cloneDir, target)}: wieder grün — ${version} (\`${tip.slice(0, 7)}\`) ist live.`);
   log(`🚀 ${version} (${tip.slice(0, 7)}) is live on ${target}.`);
   if (after) {
     // the first release in this mode: what was live before counts as checked (it went through the gate in front)
     if (state.commit && state.version) await ssh.execCommand(`[ -e ${q(validatedPath(b, target))} ] || printf %s ${q(JSON.stringify({ commit: state.commit, version: state.version, at: new Date().toISOString(), assumed: true }))} > ${q(validatedPath(b, target))}`);
-    startValidator(cloneDir, target);
+    try { startValidator(cloneDir, target); }
+    catch (e) {
+      log(`⚠️  Validator could not be started: ${e.message}`);
+      await notify(`🟠 ${label(cloneDir, target)}: Hintergrundprüfung konnte nicht gestartet werden (${os.hostname()}) — ${version} ist live und NICHT geprüft.\n> ${String(e.message).slice(0, 300)}`);
+    }
   }
   return tip;
 }
@@ -434,7 +502,7 @@ async function runTrain(agentDir, target, forcePush) {
   const fastOk = pushing && process.env.RELEASE_TRAIN_FAST !== '0' && !LOCAL && !BLACKOUT.length && !BUSY_CHECK
     && head0 !== null && pushed0 === false && sees(head0);
   let fetched = false;
-  const fetchOnce = async () => { if (!fetched && !inClone) { await retry(() => run(`git fetch -q origin ${branch}`, agentDir), 'fetch'); fetched = true; } };
+  const fetchOnce = async () => { if (!fetched && !inClone) { await retry(() => runNet(`git fetch -q origin ${branch}`, agentDir), 'fetch'); fetched = true; } };
   if (!fastOk) await fetchOnce();
   let want = opt('sha') ? sh(`git rev-parse ${opt('sha')}`, gitDir) : null;
   if (!want && (flag('latest') || inClone)) want = sh(`git ls-remote origin refs/heads/${branch}`, gitDir).split(/\s/)[0];
@@ -460,12 +528,15 @@ async function runTrain(agentDir, target, forcePush) {
           const r = await tryAcquireReleaseLock(ssh, { REMOTE_BASE_PATH: b.REMOTE_BASE_PATH, target, log }).catch(() => ({}));
           if (r.lock) {
             log(`⚡ Train is free — pushing ${mine.slice(0, 7)} and building it at the same time`);
-            const pushed = new Promise((res) => spawn(`git push -q --no-verify origin HEAD:${branch}`, { cwd: agentDir, shell: true, windowsHide: true, stdio: 'ignore' })
-              .on('error', () => res(false)).on('close', (c) => res(c === 0)));
+            const pushed = new Promise((res) => {
+              const p = spawn(`git push -q --no-verify origin HEAD:${branch}`, { cwd: agentDir, shell: true, ...TREE, stdio: 'ignore' });
+              const limit = limitTimer(GIT_TIMEOUT_MS, () => killTree(p.pid));   // a hanging push must not hold the lock for ever
+              p.on('error', () => { clearTimeout(limit); res(false); }).on('close', (c) => { clearTimeout(limit); res(c === 0); });
+            });
             let liveTip = null;
-            try { liveTip = await drive(ssh, b, cloneDir, target, { tip: mine, pushed }); }
+            try { liveTip = await drive(ssh, b, cloneDir, target, { tip: mine, pushed, lock: r.lock }); }
             catch (e) {
-              if (!e.pushLost && !e.versionTaken) throw e;
+              if (!e.pushLost && !e.versionTaken && !e.lockLost) throw e;
               log(`↻ ${e.message} — taking the normal road.`);
             }
             finally { await pushed; await r.lock.release(); }
@@ -477,9 +548,9 @@ async function runTrain(agentDir, target, forcePush) {
       for (let i = 1; ; i++) {
         try {
           // just fetched above: rebase without a second fetch (v0.9.3); a retry after a lost push race fetches again
-          try { run(i === 1 && fresh ? `git rebase -q origin/${branch}` : `git pull -q --rebase origin ${branch}`, agentDir); }
+          try { if (i === 1 && fresh) run(`git rebase -q origin/${branch}`, agentDir); else runNet(`git pull -q --rebase origin ${branch}`, agentDir); }
           catch (e) { throw rebaseConflict(e); }   // not a conflict → retried below
-          run(`git push -q --no-verify origin HEAD:${branch}`, agentDir);
+          runNet(`git push -q --no-verify origin HEAD:${branch}`, agentDir);
           break;
         }
         catch (e) {
@@ -558,10 +629,11 @@ async function runTrain(agentDir, target, forcePush) {
     }
     if (r.lock) {
       let liveTip = null;
-      try { liveTip = await drive(ssh, b, cloneDir, target); }   // ssh is owned (and disposed) by the lock now
+      try { liveTip = await drive(ssh, b, cloneDir, target, { lock: r.lock }); }   // ssh is owned (and disposed) by the lock now
       catch (e) {
-        if (!e.versionTaken || ++taken > 2) throw e;
-        log(`↻ ${e.message} — building again under the next number.`);
+        if (e.lockLost) log(`↻ ${e.message} — riding along with the new driver.`);
+        else if (!e.versionTaken || ++taken > 2) throw e;
+        else log(`↻ ${e.message} — building again under the next number.`);
       }
       finally { await r.lock.release(); }
       // v0.9.3: what the driver has just made live needs no further poll
@@ -594,14 +666,22 @@ async function rollback(callerDir, target, toVersion, { onlyIfCommit = null, rea
   }
   try {
     const branch = b.REPO_BRANCH;
-    run(LOCAL ? 'git fetch origin --tags --force --quiet' : 'git fetch origin --tags --force --prune --quiet', cloneDir);
+    // by the bootstrap of main as it is now — the old release's bootstrap (loaded below) may not know the mode yet
+    const marksValidated = validateMode(b) === 'after' && !!(process.env.RELEASE_VALIDATE_CMD || b.VALIDATE_CMD);
+    await runAsync(LOCAL ? 'git fetch origin --tags --force --quiet' : 'git fetch origin --tags --force --prune --quiet', cloneDir, null, { timeoutMs: GIT_TIMEOUT_MS });
     const state = await readState(ssh, b, target);
     if (!state.version) throw new Error('Nothing known to be live — no rollback target.');
     // v0.9.3 (validator): a newer release went live while we waited for the lock — it is checked on its own
     if (onlyIfCommit && state.commit !== onlyIfCommit) { log(`ℹ️  ${String(state.commit).slice(0, 7)} is live by now, not ${onlyIfCommit.slice(0, 7)} — no rollback.`); return false; }
     const tags = sh('git tag -l "v*"', cloneDir).split('\n').map((t) => t.replace(/^v/, '')).filter((v) => /^\d+\.\d+\.\d+$/.test(v));
     const older = tags.filter((v) => compareVersions(v, state.version) < 0).sort((x, y) => compareVersions(y, x));
-    const backTo = toVersion || older[0];
+    // v0.10.0: what was really live before — the highest tag below may belong to a build that never went live, or to
+    // the very release a rollback has just left
+    // (entries a rollback has left are marked, and whatever has the content that is live now is no step back)
+    const before = (Array.isArray(state.recent) ? state.recent : [])
+      .filter((r) => r?.version && r.version !== state.version && r.commit !== state.commit && !r.rolledBack && tags.includes(r.version))
+      .map((r) => r.version);
+    const backTo = toVersion || before[0] || older[0];
     if (!backTo || !tags.includes(backTo)) throw new Error(`No release tag ${toVersion ? `v${toVersion}` : 'before ' + state.version} found.`);
     // a train tag sits on a "release v…" commit on top of the main commit; legacy tags sit on main itself
     // no "^" in these git expressions: cmd.exe (Windows execSync) eats it
@@ -616,7 +696,7 @@ async function rollback(callerDir, target, toVersion, { onlyIfCommit = null, rea
     const stamp = path.join(cloneDir, 'node_modules', '.release-train-lock');
     const want = fs.existsSync(lockFile) ? sh(`git hash-object "${lockFile}"`, cloneDir) : 'none';
     if (!fs.existsSync(stamp) || fs.readFileSync(stamp, 'utf8').trim() !== want) {
-      run('npm install --no-audit --no-fund', cloneDir); fs.writeFileSync(stamp, want);
+      await runAsync('npm install --no-audit --no-fund', cloneDir, null, { timeoutMs: INSTALL_TIMEOUT_MS }); fs.writeFileSync(stamp, want);
     }
     const max = [state.version, ...tags].filter(Boolean).reduce((a, v) => (compareVersions(v, a) > 0 ? v : a), '0.0.0');
     let version = calverNext(max);
@@ -624,22 +704,31 @@ async function rollback(callerDir, target, toVersion, { onlyIfCommit = null, rea
     run(`npm version ${version} --no-git-tag-version --allow-same-version`, cloneDir);
     if (sh('git status --porcelain --untracked-files=no', cloneDir)) run(`git commit -q -a --no-verify -m "release v${version} (rollback to v${backTo})"`, cloneDir);
     const releaseCommit = sh('git rev-parse HEAD', cloneDir);
-    run('npm run build', cloneDir, { BUILD_TARGET: target });   // no validation: this code was validated when it first went live
+    await runAsync('npm run build', cloneDir, { BUILD_TARGET: target }, { timeoutMs: BUILD_TIMEOUT_MS });   // no validation: this code was validated when it first went live
     const here = path.dirname(fileURLToPath(import.meta.url));
     run(`node "${path.join(here, 'write-version-info.js')}"`, cloneDir, { VERSION: version, DIST_DIR: b.DIST_DIR });
     run(`git tag v${version} ${releaseCommit}`, cloneDir);
-    pushTag(version, cloneDir);
+    await pushTagAsync(version, cloneDir);
     const pkg = JSON.parse(fs.readFileSync(b.PACKAGE_JSON_FILE, 'utf8'));
-    await runDeploy({ ...b, viaTrain: true, ssh, packageJson: { ...pkg, version } });
+    if (!(await lock.stillMine())) throw new Error('The release lock was taken over while the rollback built — nothing was deployed.');
+    await runDeploy({ ...b, viaTrain: true, ssh, swapGuard: lock.guard, packageJson: { ...pkg, version } });
     const by = reason || `${os.userInfo().username}@${os.hostname()}`;
     await writeState(ssh, b, target, {
       commit: base, version, deployedAt: new Date().toISOString(), host: os.hostname(),
       rolledBack: { from: state.version, fromCommit: state.commit, to: backTo, by, at: new Date().toISOString() },
-      recent: recentOf(state, version, base),
+      // everything with the content we are leaving is marked: a later --rollback must not step back onto it
+      recent: recentOf(state, version, base).map((r) => (r.commit === state.commit || r.version === state.version ? { ...r, rolledBack: true } : r)),
+      // v0.10.0: the gate — validation in front of the deploy until a release has passed (see drive()). Only where
+      // validation runs after the deploy; everywhere else it is in front anyway.
+      ...(marksValidated ? { gate: { from: state.version, fromCommit: state.commit, at: new Date().toISOString(), by } } : {}),
       // block the current tip: riders stop, nobody ships it again by accident; a new push gets a fresh build
       failed: { commit: badTip, version: state.version, host: os.hostname(), at: new Date().toISOString(),
                 error: `rolled back to v${backTo} by ${by} — push a fix, then release again` },
     });
+    // what is live now is the reference for the validator: it must never roll "back" to something a rollback left
+    if (marksValidated) {
+      await ssh.execCommand(`printf %s ${q(JSON.stringify({ commit: base, version, at: new Date().toISOString(), host: os.hostname(), rollback: true }))} > ${q(validatedPath(b, target))}`);
+    }
     log(`⏪ ${version} (= content of v${backTo}) is live on ${target}. main stays blocked at ${badTip.slice(0, 7)} until the next push.`);
     await notify(`⏪ ${label(cloneDir, target)}: Rollback von ${state.version} auf den Stand von v${backTo} (live als ${version}) durch ${by}.\nmain bleibt bei \`${badTip.slice(0, 7)}\` gesperrt, bis ein Fix gepusht ist.`);
     return true;
@@ -672,29 +761,42 @@ function startValidator(cloneDir, target) {
 }
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-/** mkdir lock with the owner's pid; a lock whose owner is gone is taken over. */
+// v0.10.0: a local lock is alive only while its owner keeps touching it — a pid alone proves nothing (after a crash
+// or a reboot Windows hands the number to another process, and the lock would be held for ever)
+const LOCAL_LOCK_STALE_MS = Number(process.env.RELEASE_VALIDATE_LOCK_STALE_SEC || 300) * 1000;
+/** mkdir lock with the owner's pid; a lock whose owner is gone or silent is taken over (moved away atomically). */
 function takeLocalLock(dir) {
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
     try { fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'pid'), String(process.pid)); return true; }
     catch {
       let pid = 0; try { pid = Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8')); } catch { /* being written */ }
       let age = 0; try { age = Date.now() - fs.statSync(dir).mtimeMs; } catch { continue; }
-      if ((pid && alive(pid)) || (!pid && age < 10_000)) return false;
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (pid ? (alive(pid) && age < LOCAL_LOCK_STALE_MS) : age < 10_000) return false;
+      // only one of several takers wins the rename; the others see the fresh lock on their next round
+      const dead = `${dir}.dead-${process.pid}-${Date.now()}`;
+      try { fs.renameSync(dir, dead); fs.rmSync(dead, { recursive: true, force: true }); } catch { /* somebody else took it over */ }
     }
   }
   return false;
 }
+const touchLocalLock = (dir) => { try { const now = new Date(); fs.utimesSync(dir, now, now); } catch { /* gone */ } };
 const dropLocalLock = (dir) => { try { if (Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8')) === process.pid) fs.rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ } };
 
-function runLogged(cmd, cwd, env, logFile) {
+/** Runs cmd with its output in logFile. Resolves { code, timedOut }; after timeoutMs the whole process tree is stopped. */
+function runLogged(cmd, cwd, env, logFile, timeoutMs = 0) {
   return new Promise((resolve) => {
     const out = fs.openSync(logFile, 'w');
-    spawn(cmd, { cwd, shell: true, windowsHide: true, stdio: ['ignore', out, out], env: { ...process.env, ...env } })
-      .on('error', () => resolve(1))
-      .on('close', (code) => { fs.closeSync(out); resolve(code ?? 1); });
+    let timedOut = false;
+    const child = spawn(cmd, { cwd, shell: true, ...TREE, stdio: ['ignore', out, out], env: { ...process.env, ...env } });
+    const timer = limitTimer(timeoutMs, () => { timedOut = true; killTree(child.pid); });
+    const done = (code) => { clearTimeout(timer); try { fs.closeSync(out); } catch { /* closed */ } resolve({ code: code ?? 1, timedOut }); };
+    child.on('error', () => done(1)).on('close', done);
   });
 }
+const logTail = (file) => {
+  try { return fs.readFileSync(file, 'utf8').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim().split(/\r?\n/).filter((l) => l.trim()).slice(-12).join('\n').slice(-900); }
+  catch { return ''; }
+};
 
 async function validateAfter(cloneDir, target) {
   // v0.9.7: lowest priority for the validator and everything it starts (npm install, typecheck, test suite) — a
@@ -711,10 +813,17 @@ async function validateAfter(cloneDir, target) {
     try {
       for (const t0 = Date.now(); !takeLocalLock(runLock);) {
         if (Date.now() - t0 > 3 * 3600_000) throw new Error('Waited 3 h for the running validator.');
+        touchLocalLock(waitLock);
         await sleep(3000);
       }
     } finally { dropLocalLock(waitLock); }
   }
+  const beat = setInterval(() => touchLocalLock(runLock), 15_000);
+  beat.unref?.();
+  // what is being checked right now — for the message when this validator dies (see main())
+  const what = { version: null, commit: null };
+  validateAfter.current = what;
+  const timeoutMs = Number(process.env.RELEASE_VALIDATE_TIMEOUT_MIN || 30) * 60_000;
   try {
     for (;;) {
       const b = { ...(await loadBootstrap(cloneDir)), target };
@@ -728,17 +837,19 @@ async function validateAfter(cloneDir, target) {
       } finally { ssh.dispose(); }
       const live = state.commit;
       if (!live || good?.commit === live) { log(`✅ Nothing left to validate (${state.version || 'nothing'} is live).`); return; }
+      what.version = state.version; what.commit = live; what.red = false;
 
-      // the validation worktree at exactly what is live
+      // the validation worktree at exactly what is live, without leftovers of the run before
       // (it shares the repository with the release clone, where a driver may run git right now → retry)
       const usable = fs.existsSync(path.join(dir, '.git')) && shTry('git rev-parse HEAD', dir) !== null;
-      if (shTry(`git cat-file -e ${live}`, cloneDir) === null) shTry('git fetch -q origin', cloneDir);
+      if (shTry(`git cat-file -e ${live}`, cloneDir) === null) await runAsync('git fetch -q origin', cloneDir, null, { timeoutMs: GIT_TIMEOUT_MS }).catch(() => {});
       if (!usable) {
         shTry('git worktree prune', cloneDir);
         fs.rmSync(dir, { recursive: true, force: true });
         await retry(() => run(`git worktree add -q -f --detach "${dir}" ${live}`, cloneDir), 'worktree add');
       } else {
         await retry(() => run(`git checkout -q -f --detach ${live}`, dir), 'checkout');
+        shTry('git clean -fdq', dir);   // untracked, not ignored: node_modules and the copied config stay
       }
       copyLocalConfig(dir, cloneDir);
       const lockFile = ['package-lock.json', 'npm-shrinkwrap.json'].map((f) => path.join(dir, f)).find(fs.existsSync);
@@ -746,42 +857,68 @@ async function validateAfter(cloneDir, target) {
       const stamp = path.join(dir, 'node_modules', '.release-train-lock');
       if (!fs.existsSync(stamp) || fs.readFileSync(stamp, 'utf8').trim() !== want) {
         log('📦 Validation worktree: npm install');
-        run('npm install --no-audit --no-fund', dir);
+        await runAsync('npm install --no-audit --no-fund', dir, null, { timeoutMs: INSTALL_TIMEOUT_MS });
         fs.writeFileSync(stamp, want);
       }
 
-      const t0 = Date.now();
-      log(`🧪 Validating ${state.version} (${live.slice(0, 7)})${good?.commit ? ` against ${good.version} (${String(good.commit).slice(0, 7)})` : ''}: ${cmd}`);
+      const env = good?.commit ? { RELEASE_PREV_COMMIT: String(good.commit) } : {};
       const runLog = `${dir}.last.log`;
-      const code = await runLogged(cmd, dir, good?.commit ? { RELEASE_PREV_COMMIT: String(good.commit) } : {}, runLog);
+      let t0 = Date.now();
+      log(`🧪 Validating ${state.version} (${live.slice(0, 7)})${good?.commit ? ` against ${good.version} (${String(good.commit).slice(0, 7)})` : ''}: ${cmd}`);
+      let res = await runLogged(cmd, dir, env, runLog, timeoutMs);
+      let flaky = null;
+      if (res.code !== 0 && !res.timedOut) {
+        // v0.10.0: one red run does not take production back — a test that wobbles under load is not a broken release
+        flaky = logTail(runLog);
+        try { fs.copyFileSync(runLog, `${dir}.first-red.log`); } catch { /* no log */ }
+        log(`↻ ${state.version} failed (exit ${res.code}) after ${Math.round((Date.now() - t0) / 1000)}s — running the validation once more before anything is rolled back.`);
+        t0 = Date.now();
+        res = await runLogged(cmd, dir, env, runLog, timeoutMs);
+      }
       const secs = Math.round((Date.now() - t0) / 1000);
-      if (code === 0) {
-        log(`✅ ${state.version} (${live.slice(0, 7)}) passed in ${secs}s.`);
+
+      if (res.timedOut) {
+        // no verdict: neither validated nor rolled back — a human has to look (and the next release is checked again)
+        log(`⏱ ${state.version} (${live.slice(0, 7)}): validation stopped after ${Math.round(timeoutMs / 60_000)} min without a result.`);
+        await notify(`🟠 ${label(cloneDir, target)}: Prüfung nach dem Livegang von ${state.version} (\`${live.slice(0, 7)}\`) lief ins Zeitlimit (${Math.round(timeoutMs / 60_000)} min, ${os.hostname()}) und wurde abgebrochen${flaky !== null ? ' — der erste Lauf war ROT' : ''}.\nDer Stand ist NICHT geprüft und bleibt live — bitte nachsehen (${runLog}).${flaky !== null ? `\n\`\`\`${flaky}\`\`\`` : ''}`);
+        return;
+      }
+
+      if (res.code === 0) {
+        log(`✅ ${state.version} (${live.slice(0, 7)}) passed in ${secs}s${flaky !== null ? ' (second run; the first one was red)' : ''}.`);
+        if (flaky !== null) await notify(`🟡 ${label(cloneDir, target)}: Prüfung von ${state.version} (\`${live.slice(0, 7)}\`) war im ersten Lauf rot, im zweiten grün (${os.hostname()}) — kein Rollback, aber ein wackeliger Test:\n\`\`\`${flaky}\`\`\``);
+        // The mark is written only while this commit is STILL live. If something else is live by now — a newer
+        // release, or a rollback that has set the mark itself — this result is history: the mark must neither go
+        // back to an older commit nor forward onto a state a rollback has just left. The loop looks again.
         ssh = await connectFromEnv(b.ENV_FILE);
         try {
           const p = validatedPath(b, target);
-          await ssh.execCommand(`printf %s ${q(JSON.stringify({ commit: live, version: state.version, at: new Date().toISOString(), host: os.hostname() }))} > ${q(p + '.tmp')} && mv ${q(p + '.tmp')} ${q(p)}`);
+          const nowLive = (await readState(ssh, b, target)).commit;
+          if (nowLive !== live) { log(`ℹ️  ${String(nowLive).slice(0, 7)} is live by now — ${state.version} is not recorded as validated.`); continue; }
+          const w = await ssh.execCommand(`printf %s ${q(JSON.stringify({ commit: live, version: state.version, at: new Date().toISOString(), host: os.hostname() }))} > ${q(p + '.tmp')} && mv ${q(p + '.tmp')} ${q(p)} && echo written`);
+          if (!String(w.stdout).includes('written')) throw new Error(`Could not record ${state.version} as validated on the server: ${String(w.stderr).split('\n')[0]}`);
         } finally { ssh.dispose(); }
         continue;   // something newer may be live by now
       }
 
-      // red — unless something newer is live already (maybe the fix): that one is checked next
+      // red twice — unless something newer is live already (maybe the fix): that one is checked next
+      what.red = true;   // if anything below fails, the message says that this release WAS red
       ssh = await connectFromEnv(b.ENV_FILE);
       let now; try { now = await readState(ssh, b, target); } finally { ssh.dispose(); }
       if (now.commit !== live) { log(`❌ ${state.version} failed, but ${now.version} is live by now — checking that one.`); continue; }
-      let tail = ''; try { tail = fs.readFileSync(runLog, 'utf8').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim().split(/\r?\n/).filter((l) => l.trim()).slice(-12).join('\n').slice(-900); } catch { /* no log */ }
-      log(`❌ ${state.version} (${live.slice(0, 7)}) failed validation after ${secs}s (exit ${code}).`);
+      const tail = logTail(runLog);
+      log(`❌ ${state.version} (${live.slice(0, 7)}) failed validation twice (exit ${res.code}, second run ${secs}s).`);
       const canRoll = good?.version && good.commit !== live;
-      await notify(`🔴 ${label(cloneDir, target)}: Prüfung NACH dem Livegang von ${state.version} (\`${live.slice(0, 7)}\`) ist rot (${os.hostname()}).\n\`\`\`${tail}\`\`\`\n${canRoll ? `Rolle automatisch auf den Stand von v${good.version} zurück.` : 'Kein geprüfter Stand zum Zurückrollen bekannt — bitte sofort einen Fix pushen.'}`);
+      await notify(`🔴 ${label(cloneDir, target)}: Prüfung NACH dem Livegang von ${state.version} (\`${live.slice(0, 7)}\`) ist rot, in zwei Läufen (${os.hostname()}).\n\`\`\`${tail}\`\`\`\n${canRoll ? `Rolle automatisch auf den Stand von v${good.version} zurück. Bis ein Release wieder grün ist, wird VOR dem Livegang geprüft.` : 'Kein geprüfter Stand zum Zurückrollen bekannt — bitte sofort einen Fix pushen.'}`);
       if (!canRoll) return;
       try { await rollback(cloneDir, target, good.version, { onlyIfCommit: live, reason: `validation after release (${os.hostname()})` }); }
       catch (e) {
         await notify(`🔴 ${label(cloneDir, target)}: automatisches Zurückrollen auf v${good.version} ist FEHLGESCHLAGEN — ${state.version} bleibt live.\n> ${String(e.message).slice(0, 300)}`);
-        throw e;
+        throw Object.assign(e, { notified: true });
       }
       // loop: after the rollback the live commit is the checked one again; a newer release gets its own run
     }
-  } finally { dropLocalLock(runLock); }
+  } finally { clearInterval(beat); dropLocalLock(runLock); }
 }
 
 // v0.9.0: running ON the deploy server (releaseTrain.build "server"): its read-only deploy key cannot push tags. The
@@ -790,30 +927,37 @@ async function validateAfter(cloneDir, target) {
 // v0.9.1: a rejected push is looked at before it stops anything — the tag may simply be there already (same commit),
 // or another train took the number while we built (other commit): then the caller of drive() builds again.
 const LOCAL = process.env.RELEASE_LOCAL === '1';
-function pushTag(version, cloneDir) {
-  try { run(`git push -q --no-verify origin refs/tags/v${version}`, cloneDir); }
-  catch (e) {
-    if (LOCAL) { log(`ℹ️  Tag v${version} stays in the server clone (no push rights here) — the caller pushes it.`); return; }
-    const remote = (shTry(`git ls-remote --tags origin refs/tags/v${version}`, cloneDir) || '').split(/\s/)[0];
-    const mine = shTry(`git rev-parse refs/tags/v${version}`, cloneDir);
-    if (remote && remote === mine) { log(`ℹ️  Tag v${version} is already on origin (same commit).`); return; }
-    if (remote) {
-      shTry(`git tag -d v${version}`, cloneDir);   // ours never left this clone; the next fetch brings the real one
-      throw Object.assign(new Error(`Version ${version} was taken by another train while this one built (tag on origin = ${remote.slice(0, 7)}, built here = ${String(mine).slice(0, 7)}); nothing was deployed`), { versionTaken: true });
-    }
-    throw e;
+/** Why was the tag push refused? Returns when the tag is fine after all, throws versionTaken or the reason. */
+function tagVerdict(version, cloneDir) {
+  if (LOCAL) { log(`ℹ️  Tag v${version} stays in the server clone (no push rights here) — the caller pushes it.`); return; }
+  let remote = '';
+  try { remote = execSync(`git ls-remote --tags origin refs/tags/v${version}`, { cwd: cloneDir, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 }).toString().split(/\s/)[0]; } catch { /* unreachable */ }
+  const mine = shTry(`git rev-parse refs/tags/v${version}`, cloneDir);
+  if (remote && remote === mine) { log(`ℹ️  Tag v${version} is already on origin (same commit).`); return; }
+  if (remote) {
+    shTry(`git tag -d v${version}`, cloneDir);   // ours never left this clone; the next fetch brings the real one
+    throw Object.assign(new Error(`Version ${version} was taken by another train while this one built (tag on origin = ${remote.slice(0, 7)}, built here = ${String(mine).slice(0, 7)}); nothing was deployed`), { versionTaken: true });
   }
+  throw new Error(`Could not push tag v${version} to origin.`);
 }
 
-/** v0.9.3: the same, without blocking — runs while the build does. Rejects with versionTaken like pushTag. */
+/** Pushes the tag without blocking the event loop (the build runs meanwhile, the lock's heartbeat must keep going).
+ *  Rejects with versionTaken when another train took the number. v0.10.0: the only way tags are pushed. */
 function pushTagAsync(version, cloneDir) {
-  const p = new Promise((resolve, reject) => {
-    const c = spawn(`git push -q --no-verify origin refs/tags/v${version}`, { cwd: cloneDir, shell: true, windowsHide: true, stdio: 'ignore' });
-    c.on('error', () => resolve(false));
-    c.on('close', (code) => resolve(code === 0));
-  }).then((ok) => { if (!ok) pushTag(version, cloneDir); });   // the sync path looks at why it was refused
+  const p = new Promise((resolve) => {
+    const c = spawn(`git push -q --no-verify origin refs/tags/v${version}`, { cwd: cloneDir, shell: true, ...TREE, stdio: 'ignore' });
+    const limit = limitTimer(GIT_TIMEOUT_MS, () => killTree(c.pid));
+    c.on('error', () => { clearTimeout(limit); resolve(false); });
+    c.on('close', (code) => { clearTimeout(limit); resolve(code === 0); });
+  }).then((ok) => { if (!ok) tagVerdict(version, cloneDir); });
   p.catch(() => {});
   return p;
+}
+
+/** Takes back the tag of a build that never went live — on origin only when OUR push put it there. */
+async function dropTag(version, cloneDir, pushedByUs) {
+  shTry(`git tag -d v${version}`, cloneDir);
+  if (pushedByUs && !LOCAL) await runAsync(`git push -q --no-verify origin :refs/tags/v${version}`, cloneDir, null, { timeoutMs: GIT_TIMEOUT_MS }).catch(() => {});
 }
 
 /** v0.9.9: <dist>/build.info, the same content cli/write-version-info.js writes — without a node start of its own */
@@ -937,7 +1081,16 @@ async function main() {
     if (k === 'NODE_OPTIONS') process.env[k] = [process.env[k], v].filter(Boolean).join(' ');
     else if (process.env[k] === undefined) process.env[k] = String(v);
   }
-  if (flag('validate-after')) return validateAfter(cloneDirFor(callerDir), target);
+  if (flag('validate-after')) {
+    const cloneDir = cloneDirFor(callerDir);
+    try { return await validateAfter(cloneDir, target); }
+    catch (e) {
+      // v0.10.0: never silently — a dead validator means releases go live unchecked
+      const w = validateAfter.current || {};
+      if (!e.notified) await notify(`🟠 ${label(cloneDir, target)}: Hintergrundprüfung abgebrochen (${os.hostname()})${w.version ? ` bei ${w.version} (\`${String(w.commit).slice(0, 7)}\`)` : ''} — ${w.red ? 'der Live-Stand war in zwei Läufen ROT und wurde NICHT zurückgerollt' : 'der Live-Stand ist NICHT geprüft'}.\n> ${String(e?.message ?? e).split('\n')[0].slice(0, 300)}`);
+      throw e;
+    }
+  }
   const rb = args.find((a) => a === '--rollback' || a.startsWith('--rollback='));
   if (rb && serverMode(callerDir)) return runServerTrain({ agentDir: callerDir, target, rollback: rb, log });
   if (rb) return rollback(callerDir, target, rb.includes('=') ? rb.split('=')[1].replace(/^v/, '') : null);
@@ -947,7 +1100,7 @@ async function main() {
   let agentDir = worktreeOf(callerDir, branchArg);
   let tmp = null;
   if (!agentDir) {
-    await retry(() => run('git fetch -q origin', callerDir), 'fetch');
+    await retry(() => runNet('git fetch -q origin', callerDir), 'fetch');
     const ref = shTry(`git rev-parse --verify -q refs/heads/${branchArg}`, callerDir) ? branchArg : `origin/${branchArg}`;
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'release-train-'));
     run(`git worktree add -q --detach "${tmp}" ${ref}`, callerDir);

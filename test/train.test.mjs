@@ -32,6 +32,14 @@
 //  (1 also checks the deploy archive packed in Node, 0.9.5: long paths, spaces/umlauts, empty directories)
 //  15. delta deploy (0.9.6): the second release uploads only changed files, staging is built from hard links and
 //      verified on the server; a file changed behind the deploy's back makes it upload everything again
+//  16. the release lock has an owner (0.10.0): a build longer than the heartbeat limit keeps its lock (the heartbeat
+//      runs while it builds), and a driver whose lock was taken over deploys nothing and rides along
+//  17. the validator cannot fail silently and does not roll back lightly (0.10.0): red then green = no rollback but a
+//      Slack 🟡; a hanging validation is stopped (🟠, no rollback); a validator that cannot start is reported; after a
+//      rollback the gate is closed — the next push that still contains the red commit is stopped BEFORE the deploy,
+//      the fix opens the gate again
+//  18. runtime data inside the deploy target (preserveSubdirs, 0.10.0): it survives a deploy; when one directory
+//      cannot be moved, the deploy stops, what was already moved is put back and the old version stays live
 // Everything is removed afterwards (temp dir, remote dir) unless KEEP=1.
 import { execSync, spawn } from 'node:child_process';
 import http from 'node:http';
@@ -138,7 +146,7 @@ async function setup() {
   await remote(`rm -rf ${REMOTE} && mkdir -p ${REMOTE}`);
 }
 
-function bootstrapSource(postDeploy) {
+function bootstrapSource(postDeploy, preserve = []) {
   return `import { createRequire } from 'node:module';
 import makeBootstrap from '@linkventures/release-tools/src/core/bootstrap-factory.js';
 const require = createRequire(import.meta.url);
@@ -149,7 +157,7 @@ export default makeBootstrap({
   remoteBasePath: '${REMOTE}/',
   validTargets: ['test'],
   defaultTarget: 'test',
-  deployItems: [{ path: 'dist', isDir: true, remoteSubdir: 'dist' }],
+  deployItems: [{ path: 'dist', isDir: true, remoteSubdir: 'dist', preserveSubdirs: ${JSON.stringify(preserve)} }],
   postDeployCommands: ${JSON.stringify(postDeploy)},
 });
 `;
@@ -194,7 +202,7 @@ async function scenarioKilledDriver() {
   const next = train(dir, ['--push'], { RELEASE_LOCK_HEARTBEAT_STALE_MIN: '0.5' });
   const r = await next.done;
   check(r.code === 0, `nächster Lauf übernimmt und released (${Math.round((Date.now() - t0) / 1000)} s)`);
-  check(/Breaking dead release lock/.test(r.out), 'toter Lock per Herzschlag erkannt');
+  check(/Broke a dead release lock/.test(r.out), 'toter Lock per Herzschlag erkannt');
 }
 
 async function scenarioBrokenBuild() {
@@ -499,6 +507,135 @@ async function scenarioDelta() {
   check((await umlaut()) === 'umlaut' && (await files()).includes('delta3.txt'), 'danach ist der Inhalt wieder der gebaute');
 }
 
+async function scenarioLockOwner() {
+  console.log('\n16. Die Sperre hat einen Eigentümer');
+  const state = async () => JSON.parse((await remote(`cat ${REMOTE}/.release-state-test.json`)) || '{}');
+  const until = async (fn, secs) => { for (const t0 = Date.now(); Date.now() - t0 < secs * 1000; await sleep(1000)) if (await fn()) return true; return false; };
+  const a = agent('lock-a');
+  const rider = agent('lock-r');
+  commit(a, 'PAUSE_BUILD', 'x\n', 'slow build (25 s)');
+  // a) 25 s of build, heartbeat every 3 s, a waiter that would break a lock silent for 12 s
+  const drv = train(a, ['--push'], { RELEASE_LOCK_HEARTBEAT_SEC: '3' });
+  await sleep(6000);
+  const rid = train(rider, ['--latest'], { RELEASE_LOCK_HEARTBEAT_STALE_MIN: '0.2' });
+  const [d1, r1] = [await drv.done, await rid.done];
+  check(d1.code === 0 && r1.code === 0 && !/Broke a dead release lock/.test(r1.out) && builds([d1, r1]) === 1, 'langer Bau behält seine Sperre: der Wartende bricht sie nicht und fährt mit');
+  // b) the lock is taken over mid-build
+  commit(a, 'lock2.txt', '2\n', 'second slow release');
+  const run = train(a, ['--push']);
+  const locked = await until(() => /🚂 Driving/.test(run.out), 40);
+  await sleep(4000);
+  await remote(`echo '{"host":"another driver"}' > ${REMOTE}/.release-lock-test/owner.json`);
+  const lost = await until(() => /lock was taken over/.test(run.out), 60);
+  const mid = await state();
+  check(locked && lost && mid.commit !== sh('git rev-parse HEAD', a), 'übernommene Sperre: der alte Fahrer liefert nichts aus');
+  check((await remote(`cat ${REMOTE}/.release-lock-test/owner.json`)).includes('another driver'), 'und lässt die fremde Sperre stehen');
+  await remote(`rm -rf ${REMOTE}/.release-lock-test`);
+  const r2 = await run.done;
+  check(r2.code === 0 && (await state()).commit === sh('git rev-parse HEAD', a), 'danach fährt er mit bzw. neu und der Commit geht live');
+  removeAndCommit(a, 'PAUSE_BUILD', 'fast build again');
+  check((await train(a, ['--push']).done).code === 0, 'aufgeräumt');
+}
+
+async function scenarioValidatorHardened() {
+  console.log('\n17. Prüfer fällt nicht lautlos aus und rollt nicht leichtfertig zurück');
+  const env = { RELEASE_VALIDATE_MODE: 'after', RELEASE_VALIDATE_CMD: 'node validate.mjs' };
+  const state = async () => JSON.parse((await remote(`cat ${REMOTE}/.release-state-test.json`)) || '{}');
+  const good = async () => JSON.parse((await remote(`cat ${REMOTE}/.release-validated-test.json 2>/dev/null`)) || '{}');
+  const files = async () => remote(`cat ${REMOTE}/test/dist/files.txt`);
+  const until = async (fn, secs) => { for (const t0 = Date.now(); Date.now() - t0 < secs * 1000; await sleep(2000)) if (await fn()) return true; return false; };
+  const idle = () => until(() => !fs.existsSync(path.join(TMP, '_release', 'proj-validate.running')) && !fs.existsSync(path.join(TMP, '_release', 'proj-validate.waiting')), 240);
+  const validated = async () => { const s = await state(); return (await until(async () => (await good()).commit === s.commit, 240)) && s; };
+  const dir = agent('hard');
+  const flakyId = `${Date.now()}`;
+  commit(dir, 'validate.mjs', [
+    "import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';",
+    "if (fs.existsSync('HANG.txt')) await new Promise((r) => setTimeout(r, 600_000));",
+    "if (fs.existsSync('FLAKY.txt')) { const m = path.join(os.tmpdir(), 'rt-flaky-' + fs.readFileSync('FLAKY.txt', 'utf8').trim()); if (!fs.existsSync(m)) { fs.writeFileSync(m, ''); console.error('flaky test red once'); process.exit(1); } }",
+    "if (fs.existsSync('RED.txt')) { console.error('test suite red on purpose'); process.exit(1); }",
+  ].join('\n') + '\n', 'validation with switches');
+  check((await train(dir, ['--push'], env).done).code === 0 && !!(await validated()), 'Ausgangsstand geprüft');
+  await idle();
+
+  // red once, then green
+  commit(dir, 'FLAKY.txt', `${flakyId}\n`, 'a test that wobbles');
+  check((await train(dir, ['--push'], env).done).code === 0, 'wackeliger Stand released');
+  const sF = await validated();
+  check(!!sF && (await files()).includes('FLAKY.txt') && sF.commit === sh('git rev-parse HEAD', dir), 'erster Lauf rot, zweiter grün: geprüft, kein Rollback');
+  check(slackMessages.some((x) => x.startsWith('🟡') && /ersten Lauf rot/.test(x) && /flaky test red once/.test(x)), 'Slack-Meldung 🟡 zum wackeligen Test');
+  await idle();
+  try { fs.rmSync(path.join(os.tmpdir(), `rt-flaky-${flakyId}`)); } catch { /* not there */ }
+
+  // a validation that never ends
+  commit(dir, 'HANG.txt', 'x\n', 'a validation that hangs');
+  check((await train(dir, ['--push'], { ...env, RELEASE_VALIDATE_TIMEOUT_MIN: '0.15' }).done).code === 0, 'hängender Stand released');
+  const sH = await state();
+  check(await until(() => slackMessages.some((x) => x.startsWith('🟠') && /Zeitlimit/.test(x)), 120), 'hängende Prüfung wird abgebrochen und gemeldet (🟠)');
+  await idle();
+  check((await files()).includes('HANG.txt') && (await good()).commit !== sH.commit && (await state()).commit === sH.commit, 'ohne Urteil: nicht als geprüft vermerkt, kein Rollback');
+  removeAndCommit(dir, 'HANG.txt', 'no hang any more');
+  check((await train(dir, ['--push'], env).done).code === 0 && !!(await validated()), 'danach wieder normal geprüft');
+  await idle();
+
+  // a validator that cannot start
+  fs.writeFileSync(path.join(TMP, 'blocker'), 'a file where a directory is expected');
+  commit(dir, 'nostart.txt', 'x\n', 'validator cannot start');
+  const n0 = slackMessages.length;
+  const rN = await train(dir, ['--push'], { ...env, RELEASE_VALIDATE_DIR: fwd(path.join(TMP, 'blocker', 'sub', 'validate')) }).done;
+  check(rN.code === 0 && (await files()).includes('nostart.txt'), 'Prüfer startet nicht: der Release ist trotzdem sauber durch');
+  check(await until(() => slackMessages.slice(n0).some((x) => x.startsWith('🟠') && /NICHT geprüft/.test(x)), 30), 'und es wird gemeldet (🟠)');
+  commit(dir, 'again.txt', 'x\n', 'validated again');
+  check((await train(dir, ['--push'], env).done).code === 0 && !!(await validated()), 'nächster Release holt die Prüfung nach');
+  await idle();
+  const sGood = await state();
+
+  // red twice → rollback → gate
+  commit(dir, 'RED.txt', 'x\n', 'break the tests');
+  check((await train(dir, ['--push'], env).done).code === 0, 'roter Stand released');
+  check(await until(async () => !(await files()).includes('RED.txt'), 240), 'zwei rote Läufe: automatisch zurückgerollt');
+  await idle();
+  const sR = await state();
+  check(sR.commit === sGood.commit && !!sR.gate && (await good()).commit === sGood.commit, 'Schranke gesetzt, geprüfter Stand = zurückgerollter Stand');
+  const other = agent('hard-other');   // another agent: its push still contains the red commit
+  commit(other, 'other.txt', 'x\n', 'unrelated change on top of the red commit');
+  const rO = await train(other, ['--push'], env).done;
+  check(rO.code !== 0 && /\(gate\)/.test(rO.out) && /Validation failed/.test(rO.out), 'fremder Push auf den roten Stand: Prüfung VOR dem Livegang hält ihn auf');
+  const fO = await files();
+  check(!fO.includes('RED.txt') && !fO.includes('other.txt') && (await state()).commit === sGood.commit, 'live bleibt der gute Stand');
+  sh('git pull -q --rebase origin main', dir);
+  removeAndCommit(dir, 'RED.txt', 'fix the tests');
+  const rF = await train(dir, ['--push'], env).done;
+  const sFix = await state();
+  check(rF.code === 0 && /Gate open again/.test(rF.out) && !sFix.gate && (await good()).commit === sFix.commit, 'der Fix besteht vor dem Livegang, Schranke wieder offen, Stand geprüft');
+  check((await files()).includes('other.txt') && !(await files()).includes('RED.txt'), 'live: Fix samt der fremden Änderung');
+  await idle();
+}
+
+async function scenarioPreserve() {
+  console.log('\n18. Laufzeitdaten im Zielordner überleben, ein Fehler stellt alles zurück');
+  const live = `${REMOTE}/test/dist`;
+  const version = async () => remote(`cat ${live}/index.txt`);
+  const data = async () => remote(`cat ${live}/uploads/a.jpg 2>&1; cat '${live}/data dir/x.txt' 2>&1`);
+  const dir = agent('keep');
+  commit(dir, 'scripts/bootstrap.js', bootstrapSource([], ['uploads', 'data dir']), 'runtime data inside dist');
+  check((await train(dir, ['--push']).done).code === 0, 'Konfiguration mit preserveSubdirs released');
+  await remote(`mkdir -p ${live}/uploads '${live}/data dir' && echo foto > ${live}/uploads/a.jpg && echo daten > '${live}/data dir/x.txt'`);
+  commit(dir, 'keep1.txt', '1\n', 'release over runtime data');
+  const r1 = await train(dir, ['--push']).done;
+  const v1 = await version();
+  check(r1.code === 0 && /preserve kept uploads/.test(r1.out) && /preserve kept data dir/.test(r1.out) && (await data()) === 'foto\ndaten', 'Deploy läuft durch, beide Ordner samt Inhalt sind noch da');
+  // the second directory cannot be moved (a directory needs write permission on itself to get a new parent)
+  await remote(`chmod a-w '${live}/data dir'`);
+  commit(dir, 'keep2.txt', '2\n', 'release that cannot move the data');
+  const r2 = await train(dir, ['--push']).done;
+  check(r2.code !== 0 && /preserve-failed data dir/.test(r2.out), 'nicht verschiebbarer Ordner: Deploy bricht ab');
+  check((await version()) === v1 && (await data()) === 'foto\ndaten', 'alte Version bleibt live, der schon verschobene Ordner ist zurück, nichts fehlt');
+  check(slackMessages.some((x) => x.startsWith('🔴') && /Deploy von/.test(x) && /preserve-failed/.test(x)), 'Slack-Meldung 🔴 nennt den Grund');
+  await remote(`chmod u+w '${live}/data dir'`);
+  const r3 = await train(dir, ['--latest']).done;
+  check(r3.code === 0 && (await version()) !== v1 && (await data()) === 'foto\ndaten', 'nach behobener Ursache geht derselbe Stand live, Daten unverändert');
+}
+
 async function main() {
   const t0 = Date.now();
   try {
@@ -522,6 +659,9 @@ async function main() {
     if (want(13)) await timed(scenarioValidateAfter);
     if (want(14)) await timed(scenarioFastPath);
     if (want(15)) await timed(scenarioDelta);
+    if (want(16)) await timed(scenarioLockOwner);
+    if (want(17)) await timed(scenarioValidatorHardened);
+    if (want(18)) await timed(scenarioPreserve);
   } finally {
     if (process.env.KEEP !== '1') {
       await remote(`rm -rf ${REMOTE}`).catch(() => {});

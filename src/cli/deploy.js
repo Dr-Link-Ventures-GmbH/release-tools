@@ -92,6 +92,16 @@ export async function runDeploy(bootstrap) {
         const localTar = path.join(tmpDir, `${base}.tgz`);
         const preserve = item.preserveSubdirs ?? [];
 
+        // v0.10.0: the train hands in a shell test "do I still own the release lock?" (bootstrap.swapGuard). It stands in
+        // front of EVERY remote command that changes staging or the live directory — a driver whose lock was taken
+        // over must neither wipe the new driver's staging nor move runtime data out of the live directory.
+        const guard = bootstrap.swapGuard ? `{ ${bootstrap.swapGuard} || { echo lock-lost; exit 9; }; } && ` : '';
+        const lostLock = (res) => {
+          if (String(res?.stdout).includes('lock-lost')) {
+            throw Object.assign(new Error('The release lock was taken over by another driver — nothing went live'), { lockLost: true });
+          }
+        };
+
         log('🧪 Permission check (parent dir writable, remote tar present)...');
         const permRes = await ssh.execCommand(
           `mkdir -p "${parent}" && echo ok > "${parent}/.deploy-test" && rm -f "${parent}/.deploy-test" && command -v tar >/dev/null && echo "write-ok"; echo "--manifest--"; cat ${sq(manifestFile)} 2>/dev/null`
@@ -120,14 +130,15 @@ export async function runDeploy(bootstrap) {
               log(`📦 Delta: ${upload.size} of ${manifest.files.size} files changed (${(packed.bytes / 1e6).toFixed(1)} MB), ${remove.length} removed`);
               await ssh.putFile(localTar, remoteTar);
               const res = await ssh.execCommand(
-                `rm -rf ${sq(staging)} && cp -al ${sq(remoteTargetDir)} ${sq(staging)} && cd ${sq(staging)} && xargs -d '\\n' -r rm -f -- && ` +
+                `${guard}rm -rf ${sq(staging)} && cp -al ${sq(remoteTargetDir)} ${sq(staging)} && cd ${sq(staging)} && xargs -d '\\n' -r rm -f -- && ` +
                 `{ find . -mindepth 1 -type d -empty -delete; true; } && tar --unlink-first -xzf ${sq(remoteTar)} -C ${sq(staging)} && rm -f ${sq(remoteTar)} && ` +
                 `chmod -R o+rX ${sq(staging)} && echo "digest=$(${REMOTE_DIGEST})"`,
                 { stdin: `./.deploy-nothing-to-remove\n${remove.map((r) => `./${r}\n`).join('')}` });
+              lostLock(res);
               const got = (String(res.stdout).match(/digest=([0-9a-f]{40})/) || [])[1];
               if (got === manifest.digest) { staged = true; log(`✅ Staging verified on the server (${got.slice(0, 12)})`); }
               else log(`ℹ️  Delta staging does not match the build (${got ? got.slice(0, 12) : String(res.stderr).split('\n')[0].slice(0, 120) || 'no digest'}) — uploading everything.`);
-            } catch (e) { log(`ℹ️  Delta deploy not possible (${String(e.message).split('\n')[0]}) — uploading everything.`); }
+            } catch (e) { if (e.lockLost) throw e; log(`ℹ️  Delta deploy not possible (${String(e.message).split('\n')[0]}) — uploading everything.`); }
           }
         }
 
@@ -151,8 +162,9 @@ export async function runDeploy(bootstrap) {
 
           log(`📂 Unpacking into staging: ${staging}`);
           const unpackRes = await ssh.execCommand(
-            `rm -rf "${staging}" && mkdir -p "${staging}" && tar -xzf "${remoteTar}" -C "${staging}" && rm -f "${remoteTar}" && chmod -R o+rX "${staging}" && echo "unpack-ok"`
+            `${guard}rm -rf "${staging}" && mkdir -p "${staging}" && tar -xzf "${remoteTar}" -C "${staging}" && rm -f "${remoteTar}" && chmod -R o+rX "${staging}" && echo "unpack-ok"`
           );
+          lostLock(unpackRes);
           if (!unpackRes.stdout.includes('unpack-ok')) {
             console.error('❌ Remote unpack failed.');
             if (unpackRes.stderr) console.error('   STDERR:', unpackRes.stderr);
@@ -161,27 +173,35 @@ export async function runDeploy(bootstrap) {
         }
         fs.rmSync(tmpDir, { recursive: true, force: true });
 
-        // Runtime data (preserveSubdirs, e.g. uploads/) moves from the live
-        // dir into staging BEFORE the swap, so it survives every deploy —
-        // same guarantee the old selective clean gave, without the
-        // mixed-ownership rm -rf hazard (NAKBase 2026-05-29: 89 image files
-        // lost because rm -rf silently skipped www-data-owned subdirs while
-        // shredding temruk-owned ones).
-        for (const sub of preserve) {
-          const mvRes = await ssh.execCommand(
-            `if [ -e "${remoteTargetDir}/${sub}" ]; then rm -rf "${staging}/${sub}" && mv "${remoteTargetDir}/${sub}" "${staging}/${sub}" && echo "kept"; else echo "absent"; fi`
-          );
-          log(`♻️  preserve ${sub}: ${mvRes.stdout.trim() || mvRes.stderr.trim()}`);
-        }
-
-        log(`🔁 Swapping ${staging} → ${remoteTargetDir}`);
-        const swapRes = await ssh.execCommand(
-          `{ [ ! -e "${remoteTargetDir}" ] || mv "${remoteTargetDir}" "${trash}"; } && mv "${staging}" "${remoteTargetDir}" && echo "swap-ok"`
-        );
-        if (!swapRes.stdout.includes('swap-ok')) {
-          console.error('❌ Swap failed — the previous version may still be live.');
+        // Runtime data (preserveSubdirs, e.g. uploads/) moves from the live dir into staging and then the directories
+        // are swapped (NAKBase 2026-05-29: 89 image files lost because rm -rf silently skipped www-data-owned subdirs
+        // while shredding temruk-owned ones — hence move, not clean).
+        // v0.10.0: ONE remote script, behind the lock guard, and with the way back. Before, every move was its own
+        // command whose failure was only logged: a preserve that failed still let the swap happen (and the cleanup
+        // delete the data with the old directory), and a failure after the moves left the data in staging, where the
+        // next deploy's "rm -rf staging" took it. Now: any failure moves back what was moved, puts the old directory
+        // back if it was already moved away, and the deploy stops with nothing changed.
+        log(`🔁 Swapping ${staging} → ${remoteTargetDir}${preserve.length ? ` (keeping ${preserve.join(', ')})` : ''}`);
+        const L = sq(remoteTargetDir), S = sq(staging), T = sq(trash);
+        const sub = (dir, name) => sq(`${dir}/${name}`);
+        const script = [
+          `back() { ${preserve.map((n, i) => `if [ "$m${i}" = 1 ] && [ ! -e ${sub(remoteTargetDir, n)} ] && [ -e ${sub(staging, n)} ]; then mv ${sub(staging, n)} ${sub(remoteTargetDir, n)}; fi;`).join(' ')} :; }`,
+          `fail() { back; echo "$1"; exit 3; }`,
+          bootstrap.swapGuard ? `${bootstrap.swapGuard} || { echo lock-lost; exit 9; }` : ':',
+          ...preserve.map((n, i) =>
+            `m${i}=0; if [ -e ${sub(remoteTargetDir, n)} ]; then { rm -rf ${sub(staging, n)} && mv ${sub(remoteTargetDir, n)} ${sub(staging, n)}; } || fail ${sq(`preserve-failed ${n}`)}; m${i}=1; echo ${sq(`kept ${n}`)}; else echo ${sq(`absent ${n}`)}; fi`),
+          `moved=0; if [ -e ${L} ]; then mv ${L} ${T} || fail swap-failed; moved=1; fi`,
+          `mv ${S} ${L} || { if [ "$moved" = 1 ]; then mv ${T} ${L}; fi; fail swap-failed; }`,
+          'echo swap-ok',
+        ].join('\n');
+        const swapRes = await ssh.execCommand(script);
+        for (const line of String(swapRes.stdout).split('\n')) if (/^(kept|absent) /.test(line)) log(`♻️  preserve ${line.trim()}`);
+        lostLock(swapRes);
+        if (!String(swapRes.stdout).includes('swap-ok')) {
+          const why = (String(swapRes.stdout).match(/^(preserve-failed .*|swap-failed)$/m) || [])[1] || 'no result';
+          console.error(`❌ Swap failed (${why}) — the previous version is still live, runtime data was put back.`);
           if (swapRes.stderr) console.error('   STDERR:', swapRes.stderr);
-          throw new Error('Deploy step failed (see above).');
+          throw new Error(`Deploy step failed: ${why}${swapRes.stderr ? ` — ${String(swapRes.stderr).split('\n')[0]}` : ''}`);
         }
         // what is live now — the next deploy uploads only the difference (a stale or missing file just means a full upload)
         if (manifest && !preserve.length) {
@@ -210,7 +230,9 @@ export async function runDeploy(bootstrap) {
         }
       } else {
         log(`📤 Uploading file ${item.path} → ${remoteTargetFile} ...`);
-        await ssh.execCommand(`mkdir -p "${remoteTargetDir}"`);
+        const fileGuard = bootstrap.swapGuard ? `{ ${bootstrap.swapGuard} || { echo lock-lost; exit 9; }; } && ` : '';
+        const mk = await ssh.execCommand(`${fileGuard}mkdir -p "${remoteTargetDir}"`);
+        if (String(mk.stdout).includes('lock-lost')) throw Object.assign(new Error('The release lock was taken over by another driver — nothing went live'), { lockLost: true });
         await ssh.putFile(item.path, remoteTargetFile);
         await ssh.execCommand(`chmod o+r "${remoteTargetFile}"`);
       }

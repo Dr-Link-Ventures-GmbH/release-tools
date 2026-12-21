@@ -10,10 +10,12 @@
 // timeout, Ctrl+C) no longer blocks the project for half an hour, and a long build is never mistaken for a dead one.
 // Locks of older tool versions (no heartbeat) keep the old rule: dead after RELEASE_LOCK_STALE_MIN (default 30).
 import os from 'os';
+import crypto from 'crypto';
 import { connectFromEnv } from './ssh.js';
 
 const POLL_MS = 10_000;
-const HEARTBEAT_MS = 20_000;
+// RELEASE_LOCK_HEARTBEAT_SEC: for tests only (a short heartbeat with a short stale limit)
+const HEARTBEAT_MS = Number(process.env.RELEASE_LOCK_HEARTBEAT_SEC || 20) * 1000;
 
 export const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
@@ -25,28 +27,52 @@ export function lockDir(REMOTE_BASE_PATH, target) {
  * One attempt. Resolves to { lock } when acquired, or { held, age } when someone else holds it.
  * A dead lock is broken and retried within the same call. `ssh` stays owned by the caller until a lock is
  * returned; the lock then owns it (lock.release() disposes it).
+ *
+ * v0.10.0 — the lock is OWNED, not just held:
+ *   - owner.json carries a random token; heartbeat, release and the ownership test all ask for that token, so a
+ *     driver whose lock was taken over can neither keep the new owner's lock alive nor remove it;
+ *   - lock.stillMine() and lock.guard (a shell test for the deploy's swap command) let the driver make sure, right
+ *     before anything goes live, that it still owns the lock (notebook lid closed mid-build, a build that blocked
+ *     the heartbeat, …);
+ *   - a dead lock is judged and broken in ONE remote command (age and limit computed on the server, the directory
+ *     moved away atomically): two waiters can no longer both "break" it, the second taking the first one's fresh
+ *     lock with it.
+ * The heartbeat needs a running event loop: the train runs its long commands (fetch, npm install, build) with
+ * spawn, not execSync, since the same version.
  */
 export async function tryAcquireReleaseLock(ssh, { REMOTE_BASE_PATH, target, log = console.log }) {
   const staleMin = Number(process.env.RELEASE_LOCK_STALE_MIN || 30);
   const hbStaleMin = Number(process.env.RELEASE_LOCK_HEARTBEAT_STALE_MIN || 3);
   const dir = lockDir(REMOTE_BASE_PATH, target);
+  const token = crypto.randomBytes(12).toString('hex');
   const owner = { host: os.hostname(), user: os.userInfo().username, pid: process.pid, cwd: process.cwd(),
-                  startedAt: new Date().toISOString(), heartbeat: true };
+                  startedAt: new Date().toISOString(), heartbeat: true, token };
+  const ownerFile = `${dir}/owner.json`;
+  const mine = `grep -qF ${q(token)} ${q(ownerFile)} 2>/dev/null`;
   for (let i = 0; i < 3; i++) {
     const r = await ssh.execCommand(
-      `mkdir ${q(dir)} 2>/dev/null && printf %s ${q(JSON.stringify(owner))} > ${q(dir + '/owner.json')} && echo LOCKED || ` +
-      `{ echo HELD; cat ${q(dir + '/owner.json')} 2>/dev/null; echo; echo AGE $(( $(date +%s) - $(stat -c %Y ${q(dir)} 2>/dev/null || date +%s) )); }`);
+      `d=${q(dir)}; if mkdir "$d" 2>/dev/null; then printf %s ${q(JSON.stringify(owner))} > "$d/owner.json" && echo LOCKED; else ` +
+      `age=$(( $(date +%s) - $(stat -c %Y "$d" 2>/dev/null || date +%s) )); ` +
+      `if grep -q '"heartbeat":true' "$d/owner.json" 2>/dev/null; then lim=${Math.round(hbStaleMin * 60)}; else lim=${Math.round(staleMin * 60)}; fi; ` +
+      `if [ "$age" -gt "$lim" ]; then echo BROKEN; else echo HELD; fi; cat "$d/owner.json" 2>/dev/null; echo; echo AGE $age; ` +
+      `if [ "$age" -gt "$lim" ]; then t="$d.dead-$$"; mv "$d" "$t" 2>/dev/null && rm -rf "$t"; fi; fi`);
     if (r.stdout.startsWith('LOCKED')) {
-      const timer = setInterval(() => { ssh.execCommand(`touch ${q(dir)}`).catch(() => {}); }, HEARTBEAT_MS);
+      const timer = setInterval(() => { ssh.execCommand(`${mine} && touch ${q(dir)}`).catch(() => {}); }, HEARTBEAT_MS);
       timer.unref?.();
       log(`🔒 Release lock ${dir} acquired.`);
       return {
         lock: {
           dir,
+          token,
+          /** shell test, exit 0 while this process owns the lock — for the command that makes a release live */
+          guard: `grep -qF ${q(token)} ${q(ownerFile)}`,
+          async stillMine() {
+            try { return (await ssh.execCommand(`${mine} && echo MINE`)).stdout.includes('MINE'); } catch { return false; }
+          },
           async release() {
             clearInterval(timer);
             try {
-              await ssh.execCommand(`grep -q ${q(`"pid":${owner.pid},`)} ${q(dir + '/owner.json')} && rm -rf ${q(dir)}`);
+              await ssh.execCommand(`${mine} && rm -rf ${q(dir)}`);
               log('🔓 Release lock released.');
             } finally { ssh.dispose(); }
           },
@@ -54,13 +80,9 @@ export async function tryAcquireReleaseLock(ssh, { REMOTE_BASE_PATH, target, log
       };
     }
     const age = Number((r.stdout.match(/AGE (\d+)/) || [])[1] || 0);
-    const held = (r.stdout.split('\n')[1] || '').trim() || 'unknown owner';
-    let heartbeat = false;
-    try { heartbeat = !!JSON.parse(held).heartbeat; } catch { /* older owner.json or none */ }
-    const limit = (heartbeat ? hbStaleMin : staleMin) * 60;
-    if (age > limit) {
-      log(`🧹 Breaking dead release lock (${age}s without ${heartbeat ? 'heartbeat' : 'change'}): ${held}`);
-      await ssh.execCommand(`rm -rf ${q(dir)}`);
+    const held = (r.stdout.split('\n')[1] || '').trim().replace(/"token":"[0-9a-f]+",?/, '') || 'unknown owner';
+    if (r.stdout.startsWith('BROKEN')) {
+      log(`🧹 Broke a dead release lock (${age}s without a sign of life): ${held}`);
       continue;
     }
     return { held, age };
