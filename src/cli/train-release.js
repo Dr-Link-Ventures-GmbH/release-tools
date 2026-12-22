@@ -90,6 +90,8 @@
 //     is deployed before the push has succeeded; a push that loses the race to another agent throws the build
 //     away and takes the normal road (rebase again, push, ride or drive). Not with blackout or busyCheck.
 //     RELEASE_TRAIN_FAST=0 switches it off.
+// v0.10.3 — SSH credentials from the machine (core/machine-creds.js): one helper per machine instead of a secret or a
+//   machine-specific snippet in every project, so that every project can be released from every machine.
 // v0.10.2 — build "server": the server side makes sure it runs in the clone that belongs to the target (server-train.js).
 // v0.10.1 — preserveSubdirs keeps a symlink whose target is missing at that moment (deploy.js).
 // v0.10.0 — hardening after a code review (20.12.2026). Nothing new for the good case, three holes closed:

@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import { NodeSSH } from 'node-ssh';
+import { applyMachineCreds, SSH_KEYS } from './machine-creds.js';
 
 /** Local stand-in for a NodeSSH connection: commands run in bash on this machine, putFile copies. */
 export function localConnection() {
@@ -33,7 +34,11 @@ export function localConnection() {
 
 export async function connectFromEnv(envFile) {
   if (process.env.RELEASE_LOCAL === '1') return localConnection();
+  // v0.10.3: what the caller set itself (project bootstrap, fleet pre-step) keeps the last word; what only the env
+  // file says may be replaced by this machine's own credentials helper (core/machine-creds.js)
+  const preset = new Set(SSH_KEYS.filter((k) => process.env[k] !== undefined && process.env[k] !== ''));
   dotenv.config({ path: envFile });
+  await applyMachineCreds({ preset, envFile });
   const cfg = {
     host: process.env.SSH_HOST,
     username: process.env.SSH_USER,
