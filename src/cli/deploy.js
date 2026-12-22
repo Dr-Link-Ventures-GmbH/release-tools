@@ -185,11 +185,13 @@ export async function runDeploy(bootstrap) {
         const L = sq(remoteTargetDir), S = sq(staging), T = sq(trash);
         const sub = (dir, name) => sq(`${dir}/${name}`);
         const script = [
-          `back() { ${preserve.map((n, i) => `if [ "$m${i}" = 1 ] && [ ! -e ${sub(remoteTargetDir, n)} ] && [ -e ${sub(staging, n)} ]; then mv ${sub(staging, n)} ${sub(remoteTargetDir, n)}; fi;`).join(' ')} :; }`,
+          `back() { ${preserve.map((n, i) => `if [ "$m${i}" = 1 ] && [ ! -e ${sub(remoteTargetDir, n)} ] && [ ! -L ${sub(remoteTargetDir, n)} ] && { [ -e ${sub(staging, n)} ] || [ -L ${sub(staging, n)} ]; }; then mv ${sub(staging, n)} ${sub(remoteTargetDir, n)}; fi;`).join(' ')} :; }`,
           `fail() { back; echo "$1"; exit 3; }`,
           bootstrap.swapGuard ? `${bootstrap.swapGuard} || { echo lock-lost; exit 9; }` : ':',
           ...preserve.map((n, i) =>
-            `m${i}=0; if [ -e ${sub(remoteTargetDir, n)} ]; then { rm -rf ${sub(staging, n)} && mv ${sub(remoteTargetDir, n)} ${sub(staging, n)}; } || fail ${sq(`preserve-failed ${n}`)}; m${i}=1; echo ${sq(`kept ${n}`)}; else echo ${sq(`absent ${n}`)}; fi`),
+            // -L as well: a symlink whose target is missing right now (NAKBase keeps uploads as a link to /var/lib) is still
+            // runtime data to keep — with -e alone it counted as absent and was gone after the swap (v0.10.1)
+            `m${i}=0; if [ -e ${sub(remoteTargetDir, n)} ] || [ -L ${sub(remoteTargetDir, n)} ]; then { rm -rf ${sub(staging, n)} && mv ${sub(remoteTargetDir, n)} ${sub(staging, n)}; } || fail ${sq(`preserve-failed ${n}`)}; m${i}=1; echo ${sq(`kept ${n}`)}; else echo ${sq(`absent ${n}`)}; fi`),
           `moved=0; if [ -e ${L} ]; then mv ${L} ${T} || fail swap-failed; moved=1; fi`,
           `mv ${S} ${L} || { if [ "$moved" = 1 ]; then mv ${T} ${L}; fi; fail swap-failed; }`,
           'echo swap-ok',

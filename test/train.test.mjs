@@ -617,13 +617,14 @@ async function scenarioPreserve() {
   const version = async () => remote(`cat ${live}/index.txt`);
   const data = async () => remote(`cat ${live}/uploads/a.jpg 2>&1; cat '${live}/data dir/x.txt' 2>&1`);
   const dir = agent('keep');
-  commit(dir, 'scripts/bootstrap.js', bootstrapSource([], ['uploads', 'data dir']), 'runtime data inside dist');
+  commit(dir, 'scripts/bootstrap.js', bootstrapSource([], ['uploads', 'data dir', 'link']), 'runtime data inside dist');
   check((await train(dir, ['--push']).done).code === 0, 'Konfiguration mit preserveSubdirs released');
-  await remote(`mkdir -p ${live}/uploads '${live}/data dir' && echo foto > ${live}/uploads/a.jpg && echo daten > '${live}/data dir/x.txt'`);
+  await remote(`mkdir -p ${live}/uploads '${live}/data dir' && echo foto > ${live}/uploads/a.jpg && echo daten > '${live}/data dir/x.txt' && ln -s /nonexistent/target-of-a-link ${live}/link`);
   commit(dir, 'keep1.txt', '1\n', 'release over runtime data');
   const r1 = await train(dir, ['--push']).done;
   const v1 = await version();
   check(r1.code === 0 && /preserve kept uploads/.test(r1.out) && /preserve kept data dir/.test(r1.out) && (await data()) === 'foto\ndaten', 'Deploy läuft durch, beide Ordner samt Inhalt sind noch da');
+  check((await remote(`readlink ${live}/link`)) === '/nonexistent/target-of-a-link', 'eine Verknüpfung mit (gerade) fehlendem Ziel wird mitgenommen');
   // the second directory cannot be moved (a directory needs write permission on itself to get a new parent)
   await remote(`chmod a-w '${live}/data dir'`);
   commit(dir, 'keep2.txt', '2\n', 'release that cannot move the data');
