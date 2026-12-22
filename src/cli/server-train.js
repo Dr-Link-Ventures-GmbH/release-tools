@@ -10,11 +10,18 @@
 // The file is public (callers poll it over HTTPS): no log tail in it, the full log is in the journal
 // (journalctl --user -u release-train-<repo>-<target>).
 // Times are milliseconds of the server clock (the trigger answers with the same clock).
+//
+// v0.10.2 — the right clone for the target. The caller chooses the clone, and a caller older than 0.9.2 starts every
+// target in the base clone (see core/server-clone.js). Before anything is built, this script compares its own
+// directory with the clone the project's configuration (package.json on origin/main) assigns to the target. If
+// they differ it hands over to the server-train of the right clone — same unit, same status file, same lock — and
+// only refuses when that clone does not exist or carries no release-tools yet.
 
 import { execSync, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { expectedClone } from '../core/server-clone.js';
 
 const args = process.argv.slice(2);
 const target = args.find((a) => !a.startsWith('--'));
@@ -64,8 +71,40 @@ function runTrain(round) {
   });
 }
 
+/** The clone this target belongs to according to the project itself (origin/main, else the checked-out file). */
+function cloneForTarget() {
+  let raw = null;
+  try { git('fetch -q origin main'); } catch { /* offline: use what is here */ }
+  try { raw = git('show origin/main:package.json'); } catch { try { raw = fs.readFileSync(path.join(clone, 'package.json'), 'utf8'); } catch { /* none */ } }
+  let pkg = null; try { pkg = JSON.parse(raw); } catch { return null; }
+  let repo = ''; try { repo = path.basename(git('config --get remote.origin.url')).replace(/\.git$/, ''); } catch { /* no origin */ }
+  return expectedClone(pkg, target, repo);
+}
+
+/** v0.10.2: started in the wrong clone → run the server-train of the right one instead. Resolves true when handed over. */
+function handOver() {
+  const want = cloneForTarget();
+  if (!want || path.resolve(want) === path.resolve(clone)) return false;
+  const other = path.join(want, 'node_modules', '@linkventures', 'release-tools', 'src', 'cli', 'server-train.js');
+  const why = process.env.RELEASE_TRAIN_HANDED_OVER === '1' ? 'handed over once already'
+    : !fs.existsSync(path.join(want, '.git')) ? `${want} is not a clone`
+    : !fs.existsSync(other) ? `${want} has no release-tools installed yet` : null;
+  if (why) {
+    throw new Error(`Target "${target}" belongs to the clone ${want}, but this train was started in ${clone} (${why}). ` +
+      'The caller runs release-tools older than 0.9.2, which do not know releaseTrain.server.targets — run "npm install" in the checkout you release from.');
+  }
+  log(`↪ Target "${target}" belongs to ${want}, not to this clone (${clone}) — the caller's release-tools are older than 0.9.2. Handing over.`);
+  const p = spawn(process.execPath, [other, ...args], {
+    cwd: want, stdio: 'inherit', env: { ...process.env, RELEASE_CLONE_DIR: want, RELEASE_TRAIN_HANDED_OVER: '1' },
+  });
+  p.on('error', (e) => { log('❌', e.message); process.exit(1); });
+  p.on('close', (code) => process.exit(code ?? 1));
+  return true;
+}
+
 async function main() {
   if (!target) throw new Error('Usage: server-train.js <target> [--rollback[=<version>]]');
+  if (handOver()) return;   // the other clone's server-train writes the status file and ends this process
   const startedAt = Date.now();
   writeStatus({ running: { startedAt, pid: process.pid, round: 1, phase: 'start' } });
   let res = { code: 0, tail: [] };
