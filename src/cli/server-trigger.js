@@ -111,7 +111,7 @@ export async function runServerTrain({ agentDir, target, forcePush = false, push
               gitTry('rebase --abort', agentDir);
               throw Object.assign(new Error(`Rebase onto origin/${branch} has conflicts — resolve them in ${agentDir}, commit, then run again.`), { fatal: true });
             }
-            git(`push -q origin HEAD:${branch}`, agentDir);
+            git(`push -q --no-verify origin HEAD:${branch}`, agentDir);   // the train is the gate (as train-release.js, v0.9.4)
             break;
           } catch (e) {
             if (e.fatal || i >= 8) throw e;

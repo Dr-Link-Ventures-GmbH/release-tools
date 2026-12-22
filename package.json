@@ -1,19 +1,20 @@
 {
   "name": "@linkventures/release-tools",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "description": "Shared release & deploy tooling for Link Ventures projects",
   "main": "src/cli/release.js",
   "bin": {
     "release-tools": "src/cli/release.js",
-    "release-train": "src/cli/train-release.js"
+    "release-train": "src/cli/train-release.js",
+    "release-probe": "src/cli/probe-release.js"
   },
   "scripts": {
     "release": "node src/cli/release.js",
     "release:train": "node src/cli/train-release.js",
-    "test": "node test/server-clone.test.mjs && node test/machine-creds.test.mjs && node test/train.test.mjs",
-    "test:offline": "node test/server-clone.test.mjs && node test/machine-creds.test.mjs"
+    "test": "npm run test:offline && node test/train.test.mjs",
+    "test:offline": "node test/logic.test.mjs && node test/server-clone.test.mjs && node test/machine-creds.test.mjs"
   },
   "repository": {
     "type": "git",

@@ -52,7 +52,8 @@ import { compareVersions } from '../src/core/release-lock.js';
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TRAIN = path.join(ROOT, 'src', 'cli', 'train-release.js');
+// the packed copy installed in the test project (setup): edits to the working tree during a run do not change it
+let TRAIN = path.join(ROOT, 'src', 'cli', 'train-release.js');
 const A = require(process.env.ALPHA_CREDS || 'C:/Users/mail/projects/Claude/alpha-creds.cjs');
 // A = { host, connect(), pass() } and optionally user / keyPath / remoteDir (machines other than the notebook)
 const REMOTE = A.remoteDir || '/home/temruk/rt-test';
@@ -144,6 +145,8 @@ async function setup() {
   // the release clone is a sibling of the main checkout's parent: <TMP>/_release/proj (RELEASE_CLONE_DIR)
   sh('npm install --no-audit --no-fund --silent && git add -A && git commit -q -m init && git push -q origin main', main);
   await remote(`rm -rf ${REMOTE} && mkdir -p ${REMOTE}`);
+  TRAIN = path.join(main, 'node_modules', '@linkventures', 'release-tools', 'src', 'cli', 'train-release.js');
+  if (!fs.existsSync(TRAIN)) throw new Error('packed release-tools not installed in the test project');
 }
 
 function bootstrapSource(postDeploy, preserve = []) {
@@ -249,7 +252,7 @@ async function scenarioLegacyRefused() {
   const main = path.join(TMP, 'main');
   const run = (script, args) => new Promise((res) => {
     let out = '';
-    const c = spawn(process.execPath, [path.join(ROOT, 'src', 'cli', script), 'test', ...args], { cwd: main });
+    const c = spawn(process.execPath, [path.join(path.dirname(TRAIN), script), 'test', ...args], { cwd: main });
     c.stdout.on('data', (d) => { out += d; }); c.stderr.on('data', (d) => { out += d; });
     c.on('close', (code) => res({ code, out }));
   });

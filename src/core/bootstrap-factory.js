@@ -62,6 +62,12 @@ export default function makeBootstrap(config) {
       argv1.endsWith('deploy.cjs');
 
     if ((isReleaseScript || isDeployScript) && !target) {
+      // v0.11.0: without a terminal the question could never be answered — the process ended with exit 0, having done
+      // nothing (a mistyped target looked like a successful release)
+      if (!process.stdin.isTTY) {
+        const given = positionalArgs.filter((a) => !validTargets.includes(a));
+        throw new Error(`No valid target${given.length ? ` (${given.map((g) => `"${g}"`).join(', ')} is none of them)` : ''} — valid: ${validTargets.join(', ')}.`);
+      }
       target = await askChoice(
         `🎯 Target? (${validTargets.join(', ')}): `,
         validTargets,
