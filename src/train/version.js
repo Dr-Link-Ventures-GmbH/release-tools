@@ -79,11 +79,15 @@ export function setVersion(version, cloneDir) {
   for (const name of ['package-lock.json', 'npm-shrinkwrap.json']) {
     const lf = path.join(cloneDir, name);
     if (!fs.existsSync(lf)) continue;
-    // the root version and packages[""].version — the first two "version" fields of a lockfile (v2/v3)
-    let n = 0;
-    const lock = fs.readFileSync(lf, 'utf8');
-    const head = lock.slice(0, 2000).replace(/("version"\s*:\s*")[^"]*(")/g, (m, p1, p2) => (++n <= 2 ? `${p1}${version}${p2}` : m));
-    fs.writeFileSync(lf, head + lock.slice(2000));
+    // the lockfile's own version: the root field and, in lockfile v2/v3, packages[""].version (v0.11.0: by structure —
+    // "the first two version fields" also hit a dependency in a v1 lockfile)
+    const raw = fs.readFileSync(lf, 'utf8');
+    let lock; try { lock = JSON.parse(raw); } catch { continue; }
+    if ('version' in lock) lock.version = version;
+    if (lock.packages?.['']?.version !== undefined) lock.packages[''].version = version;
+    const indent = (raw.match(/^\{\r?\n([ \t]+)"/) || [])[1] || '  ';
+    const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+    fs.writeFileSync(lf, JSON.stringify(lock, null, indent).replace(/\n/g, eol) + (raw.endsWith('\n') ? eol : ''));
   }
   log(`v${version}`);
 }

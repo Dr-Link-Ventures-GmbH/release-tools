@@ -19,26 +19,42 @@ function parseArgs(argv) {
   return { args, flags, positionalArgs };
 }
 
+/**
+ * Asks for the target. v0.11.0: until then a closed stdin (an agent, a script) left the question unanswered for ever —
+ * the process ended with exit 0, having done nothing, so a mistyped target looked like a successful release. Now the
+ * question fails when stdin ends, and without a terminal after RELEASE_TARGET_PROMPT_SEC (default 60) — a human in
+ * Git Bash/mintty, where stdin is a pipe and no TTY, can still answer.
+ */
 async function askChoice(questionText, validChoices, defaultChoice) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const question = (q) => new Promise(resolve => rl.question(q, resolve));
+  let done = false;
+  const nobody = new Promise((_, reject) => {
+    rl.on('close', () => { if (!done) reject(new Error('stdin closed')); });
+    const sec = Number(process.env.RELEASE_TARGET_PROMPT_SEC || 60);
+    if (!process.stdin.isTTY && sec > 0) setTimeout(() => { if (!done) reject(new Error(`no answer within ${sec} s`)); }, sec * 1000).unref();
+  });
+  nobody.catch(() => {});
+  const question = (q) => Promise.race([new Promise((resolve) => rl.question(q, resolve)), nobody]);
 
-  let choice = null;
-  while (!validChoices.includes(choice)) {
-    const answer = (await question(questionText)).trim().toLowerCase();
-    if (!answer && defaultChoice) {
-      choice = defaultChoice;
-      break;
+  try {
+    let choice = null;
+    while (!validChoices.includes(choice)) {
+      const answer = (await question(questionText)).trim().toLowerCase();
+      if (!answer && defaultChoice) {
+        choice = defaultChoice;
+        break;
+      }
+      if (validChoices.includes(answer)) {
+        choice = answer;
+      } else {
+        console.log('❌ Invalid choice.');
+      }
     }
-    if (validChoices.includes(answer)) {
-      choice = answer;
-    } else {
-      console.log('❌ Invalid choice.');
-    }
+    return choice;
+  } finally {
+    done = true;
+    rl.close();
   }
-
-  rl.close();
-  return choice;
 }
 
 export default function makeBootstrap(config) {
@@ -62,17 +78,16 @@ export default function makeBootstrap(config) {
       argv1.endsWith('deploy.cjs');
 
     if ((isReleaseScript || isDeployScript) && !target) {
-      // v0.11.0: without a terminal the question could never be answered — the process ended with exit 0, having done
-      // nothing (a mistyped target looked like a successful release)
-      if (!process.stdin.isTTY) {
-        const given = positionalArgs.filter((a) => !validTargets.includes(a));
-        throw new Error(`No valid target${given.length ? ` (${given.map((g) => `"${g}"`).join(', ')} is none of them)` : ''} — valid: ${validTargets.join(', ')}.`);
+      const given = positionalArgs.filter((a) => !validTargets.includes(a));
+      try {
+        target = await askChoice(
+          `🎯 Target? (${validTargets.join(', ')}): `,
+          validTargets,
+          config.defaultTarget ?? 'staging'
+        );
+      } catch (e) {
+        throw new Error(`No valid target${given.length ? ` (${given.map((g) => `"${g}"`).join(', ')} is none of them)` : ''} — valid: ${validTargets.join(', ')} (${e.message}).`);
       }
-      target = await askChoice(
-        `🎯 Target? (${validTargets.join(', ')}): `,
-        validTargets,
-        config.defaultTarget ?? 'staging'
-      );
     }
 
     const rootDir = process.cwd();

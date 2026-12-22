@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // src/cli/release.js
 //
 // Release flow for projects using @linkventures/release-tools:

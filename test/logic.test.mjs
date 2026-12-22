@@ -46,6 +46,10 @@ try {
   const lk = JSON.parse(fs.readFileSync(path.join(pdir, 'package-lock.json'), 'utf8'));
   check(pj.version === '2026.12.42' && pj.dependencies.a === '^1.0.0', 'package.json: Version gesetzt, Rest unverändert');
   check(lk.version === '2026.12.42' && lk.packages[''].version === '2026.12.42' && lk.packages['node_modules/a'].version === '1.0.0', 'Lockfile: nur die eigenen zwei Versionsfelder, keine Abhängigkeit');
+  fs.writeFileSync(path.join(pdir, 'package-lock.json'), JSON.stringify({ name: 'p', version: '1.0.0', lockfileVersion: 1, requires: true, dependencies: { a: { version: '1.0.0' } } }, null, 2) + '\n');
+  quiet(() => setVersion('2026.12.43', pdir));
+  const lk1 = JSON.parse(fs.readFileSync(path.join(pdir, 'package-lock.json'), 'utf8'));
+  check(lk1.version === '2026.12.43' && lk1.dependencies.a.version === '1.0.0', 'Lockfile v1: Abhängigkeit bleibt unberührt');
 
   // ── 3. delta ─────────────────────────────────────────────────────────────────────────────────────────────────────
   console.log('\n3. Delta-Deploy: was hochgeladen und was gelöscht wird');
@@ -131,7 +135,9 @@ try {
   const factory = pathToFileURL(path.join(ROOT, 'src', 'core', 'bootstrap-factory.js')).href;
   fs.writeFileSync(path.join(bdir, 'typo-release.js'), `import makeBootstrap from '${factory}';\nconst b = await makeBootstrap({ remoteBasePath: '/x/', validTargets: ['staging', 'production'] });\nconsole.log('TARGET', b.target);\n`);
   const t1 = spawnSync(process.execPath, [path.join(bdir, 'typo-release.js'), 'prodution'], { cwd: bdir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 });
-  check(t1.status !== 0 && /No valid target \("prodution" is none of them\) — valid: staging, production/.test(t1.stderr), 'ohne Terminal: Abbruch mit den gültigen Zielen statt Exit 0', `${t1.status} ${t1.stdout} ${t1.stderr}`);
+  check(t1.status !== 0 && /No valid target \("prodution" is none of them\) — valid: staging, production \(stdin closed\)/.test(t1.stderr), 'Eingabe geschlossen: sofort Abbruch mit den gültigen Zielen statt Exit 0', `${t1.status} ${t1.stdout} ${t1.stderr}`);
+  const t3 = spawnSync(process.execPath, [path.join(bdir, 'typo-release.js'), 'prodution'], { cwd: bdir, encoding: 'utf8', input: 'production\n', timeout: 20_000 });
+  check(t3.status === 0 && /TARGET production/.test(t3.stdout), 'Mensch ohne Terminal (Git Bash/mintty, Eingabe per Pipe): Antwort wird angenommen', `${t3.status} ${t3.stderr}`);
   const t2 = spawnSync(process.execPath, [path.join(bdir, 'typo-release.js'), 'production'], { cwd: bdir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 });
   check(t2.status === 0 && /TARGET production/.test(t2.stdout), 'gültiges Ziel läuft wie bisher', t2.stderr);
 } finally {

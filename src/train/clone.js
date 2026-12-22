@@ -3,7 +3,7 @@
 import fs from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'url';
-import { commonDirOf, dropLocalLock, INSTALL_TIMEOUT_MS, LOCAL, log, run, runAsync, sh, shTry, sleep, takeLocalLock, touchLocalLock } from './util.js';
+import { BUILD_TIMEOUT_MS, commonDirOf, dropLocalLock, INSTALL_TIMEOUT_MS, LOCAL, log, run, runAsync, sh, shTry, sleep, takeLocalLock, touchLocalLock } from './util.js';
 
 /** package.json "releaseTrain" of a checkout ({} when there is none) */
 export function trainConfig(dir) {
@@ -130,7 +130,8 @@ export async function ensureDeps(dir, { message = '📦 Lockfile changed — npm
  */
 export async function withCloneLock(cloneDir, fn) {
   const dir = path.join(commonDirOf(cloneDir), 'release-train.clone-lock');
-  const maxWait = Number(process.env.RELEASE_TRAIN_MAX_WAIT_MIN || 90) * 60_000;
+  // as long as the other driver may legitimately work (install + build + deploy); a dead or silent one is taken over
+  const maxWait = Number(process.env.RELEASE_CLONE_LOCK_MAX_WAIT_MIN || 0) * 60_000 || INSTALL_TIMEOUT_MS + BUILD_TIMEOUT_MS + 30 * 60_000;
   for (let t0 = Date.now(), said = false; !takeLocalLock(dir);) {
     if (!said) { log(`⏳ Another driver works in ${cloneDir} (other target) — waiting for it.`); said = true; }
     if (Date.now() - t0 > maxWait) throw new Error(`Waited ${Math.round(maxWait / 60_000)} min for the release clone ${cloneDir}.`);

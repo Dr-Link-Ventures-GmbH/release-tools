@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // src/cli/train-release.js — the release train: one command that brings a commit live, for any number of agents.
 //
 //   release-train <target> [<branch>] [--push] [--sha=<commit>] [--latest] [--rollback[=<version>]]

@@ -98,9 +98,18 @@ export function takeLocalLock(dir) {
       let pid = 0; try { pid = Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8')); } catch { /* being written */ }
       let age = 0; try { age = Date.now() - fs.statSync(dir).mtimeMs; } catch { continue; }
       if (pid ? (alive(pid) && age < LOCAL_LOCK_STALE_MS) : age < 10_000) return false;
-      // only one of several takers wins the rename; the others see the fresh lock on their next round
+      // only one of several takers wins the rename; the others see the fresh lock on their next round. v0.11.0: what
+      // was renamed is checked — if it is not the lock judged dead (another taker had replaced it a moment ago), it
+      // goes back instead of being deleted, so two takers can never both hold the lock
       const dead = `${dir}.dead-${process.pid}-${Date.now()}`;
-      try { fs.renameSync(dir, dead); fs.rmSync(dead, { recursive: true, force: true }); } catch { /* somebody else took it over */ }
+      try { fs.renameSync(dir, dead); } catch { continue; }   // somebody else took it over
+      let gotPid = 0; try { gotPid = Number(fs.readFileSync(path.join(dead, 'pid'), 'utf8')); } catch { /* none */ }
+      let gotAge = 0; try { gotAge = Date.now() - fs.statSync(dead).mtimeMs; } catch { /* gone */ }
+      if (gotPid !== pid || (gotPid && alive(gotPid) && gotAge < LOCAL_LOCK_STALE_MS)) {
+        try { fs.renameSync(dead, dir); } catch { fs.rmSync(dead, { recursive: true, force: true }); }
+        return false;
+      }
+      fs.rmSync(dead, { recursive: true, force: true });
     }
   }
   return false;

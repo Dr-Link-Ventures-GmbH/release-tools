@@ -12,10 +12,15 @@ Newest first from 0.11.0 on. Everything before 0.11.0 is the former header comme
   before, after a move of the file, it would have called write-version-info.js under a wrong path.
 - One driver per release clone on a machine (withCloneLock): staging and production share a clone; two drivers for different targets
   built in the same directory at once. Taken after the server lock, always in that order.
-- A mistyped target no longer ends with exit 0 after doing nothing: without a terminal the bootstrap stops with the valid targets.
+- A mistyped or missing target no longer ends with exit 0 after doing nothing: the question for the target fails as soon as stdin
+  ends, and without a terminal after RELEASE_TARGET_PROMPT_SEC (default 60) — a human in Git Bash/mintty can still answer.
+- After an independent review: the clone lock waits as long as the other driver may legitimately work (install + build + 30 min,
+  RELEASE_CLONE_LOCK_MAX_WAIT_MIN overrides); a taker that judged a local lock dead puts back what it renamed if that was
+  somebody else's fresh lock; setVersion() sets the lockfile's own version by structure (a v1 lockfile lost a dependency's version
+  in the release commit); bin entries have a shebang.
 - server-trigger pushes the branch with --no-verify like the train itself.
-- New command release-probe (src/cli/probe-release.js): can this machine release this project? Login, release state, sudo — delivers
-  nothing.
+- New command release-probe (src/cli/probe-release.js, default target production): can this machine release this project? Login,
+  release state, sudo — delivers nothing. Covered by scenario 1 of the end-to-end test.
 - Tests: test/logic.test.mjs (offline: CalVer, version in package.json, delta, tar writer, blackout, local locks, clone lock, mistyped
   target); the end-to-end test runs the packed copy of the tools, not the working tree, so edits during a run do not change it.
 - Known and left as it is: callers older than 0.9.2 check the production address after a staging release on the server and report an

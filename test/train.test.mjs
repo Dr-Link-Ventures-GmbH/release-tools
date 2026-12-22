@@ -41,7 +41,7 @@
 //  18. runtime data inside the deploy target (preserveSubdirs, 0.10.0): it survives a deploy; when one directory
 //      cannot be moved, the deploy stops, what was already moved is put back and the old version stays live
 // Everything is removed afterwards (temp dir, remote dir) unless KEEP=1.
-import { execSync, spawn } from 'node:child_process';
+import { execSync, spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -75,9 +75,9 @@ await new Promise((r) => slackMock.listen(0, '127.0.0.1', r));
 const SLACK_ENV = { RELEASE_SLACK_API: `http://127.0.0.1:${slackMock.address().port}`, RELEASE_SLACK_TOKEN: 'xoxb-test', RELEASE_SLACK_CHANNEL: 'CTEST' };
 let failures = 0;
 let lastOut = '';   // output of the last finished train run, printed when a check fails
-function check(ok, what) {
+function check(ok, what, detail = null) {
   console.log(`${ok ? '  ✅' : '  ❌'} ${what}`);
-  if (!ok) { failures++; console.log(lastOut.split(/\r?\n/).slice(-25).map((l) => `      | ${l}`).join('\n')); }
+  if (!ok) { failures++; console.log(String(detail ?? lastOut).split(/\r?\n/).slice(-25).map((l) => `      | ${l}`).join('\n')); }
 }
 
 async function remote(cmd) {
@@ -185,6 +185,12 @@ async function scenarioParallel() {
   check(!/^release v/m.test(subjects), 'kein Release-Commit auf main');
   check(sh('git tag -l "v*"', path.join(TMP, 'origin.git')).split('\n').filter(Boolean).length === n, 'ein Tag je Build');
   check(fs.existsSync(path.join(TMP, '_release', 'proj', '.env.test')), 'ignorierte Konfiguration in den Klon kopiert');
+  // 0.11.0: release-probe — login, release state, delivers nothing
+  const probe = (...a) => spawnSync(process.execPath, [path.join(path.dirname(TRAIN), 'probe-release.js'), ...a], { cwd: path.join(TMP, 'main'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 });
+  const p1 = probe('test');
+  check(p1.status === 0 && new RegExp(`PROBE main test: SSH ok .* live ${state.version}`).test(p1.stdout), 'release-probe: Anmeldung und Live-Stand, liefert nichts aus', p1.stdout + p1.stderr);
+  const p2 = probe();
+  check(p2.status === 1 && /No valid target .*valid: test/.test(p2.stdout), 'release-probe ohne Ziel: Standard production kommt beim Projekt an (hier ungültig, sauber abgelehnt)', p2.stdout + p2.stderr);
   const packed = await remote(`cd ${REMOTE}/test/dist && cat deep/${'d'.repeat(90)}/sub/${'x'.repeat(120)}.txt && cat 'deep/mit leerzeichen ü.txt' && test -d empty && echo dir-ok && stat -c %A index.txt`);
   check(packed.replace(/\s+/g, ' ') === 'long umlaut dir-ok -rw-r--r--', 'eigener Packer: langer Pfad, Leerzeichen/Umlaut, leerer Ordner, lesbar für den Webserver');
 }

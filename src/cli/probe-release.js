@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // src/cli/probe-release.js — can THIS machine release this project? Checks everything up to the deploy and delivers
 // nothing (v0.11.0).
 //
@@ -19,6 +20,8 @@ import loadProjectBootstrap from '../core/load-project-bootstrap.js';
 import { connectFromEnv } from '../core/ssh.js';
 
 const target = process.argv.slice(2).find((a) => !a.startsWith('--')) || 'production';
+// the project bootstrap takes the target from argv (and would ask for one): the default has to be there as well
+if (!process.argv.slice(2).includes(target)) process.argv.push(target);
 const name = path.basename(process.cwd());
 const say = (ok, text) => { console.log(`${ok ? '✅' : '❌'} PROBE ${name} ${target}: ${text}`); process.exit(ok ? 0 : 1); };
 
