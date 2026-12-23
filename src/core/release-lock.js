@@ -57,7 +57,14 @@ export async function tryAcquireReleaseLock(ssh, { REMOTE_BASE_PATH, target, log
       `if [ "$age" -gt "$lim" ]; then echo BROKEN; else echo HELD; fi; cat "$d/owner.json" 2>/dev/null; echo; echo AGE $age; ` +
       `if [ "$age" -gt "$lim" ]; then t="$d.dead-$$"; mv "$d" "$t" 2>/dev/null && rm -rf "$t"; fi; fi`);
     if (r.stdout.startsWith('LOCKED')) {
-      const timer = setInterval(() => { ssh.execCommand(`${mine} && touch ${q(dir)}`).catch(() => {}); }, HEARTBEAT_MS);
+      // v0.11.1: one heartbeat at a time — on a stalled connection they used to pile up every 20 s (each waiting
+      // for a channel, Node warned about 11 error listeners on the connection, 23.12.2026)
+      let beating = false;
+      const timer = setInterval(() => {
+        if (beating) return;
+        beating = true;
+        ssh.execCommand(`${mine} && touch ${q(dir)}`).catch(() => {}).finally(() => { beating = false; });
+      }, HEARTBEAT_MS);
       timer.unref?.();
       log(`🔒 Release lock ${dir} acquired.`);
       return {

@@ -3,6 +3,11 @@
 Newest first from 0.11.0 on. Everything before 0.11.0 is the former header comment of src/cli/train-release.js, kept as it was
 (it is not strictly ordered by version).
 
+## 0.11.1 (23.12.2026)
+
+- The heartbeat of the release lock sends one sign of life at a time. On a stalled connection they piled up every 20 s, each
+  waiting for a channel (Node: MaxListenersExceededWarning, 11 error listeners, ScalamentoWebsite5 release of 23.12.2026).
+
 ## 0.11.0 (22.12.2026)
 
 - src/cli/train-release.js (1123 lines) split into src/train/: util, clone, state, version, gates, drive, rollback, validator. The CLI keeps
